@@ -1,4 +1,4 @@
-# go-ssm
+# go-ssm [![Go Reference](https://pkg.go.dev/badge/github.com/bored-engineer/go-ssm.svg)](https://pkg.go.dev/github.com/bored-engineer/go-ssm)
 
 A Go client for [AWS Systems Manager Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html).
 It speaks the data channel protocol natively: the `session-manager-plugin` binary is not needed, and nothing in the
