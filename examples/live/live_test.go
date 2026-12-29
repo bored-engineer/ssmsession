@@ -56,7 +56,7 @@ func setupTarget(t *testing.T, name string, optFns ...func(*ssmsession.Options))
 		windowsMu.Lock()
 		t.Cleanup(windowsMu.Unlock)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {

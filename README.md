@@ -85,7 +85,8 @@ Each minimum was tested, and the version before it does not work. The exception 
 remote hosts. The release notes of the agent list 2.3.668.0 for interactive commands and 3.1.1188.0 for remote hosts, but
 AWS rejects these versions.
 
-Tested on Amazon Linux 2 and 2023, Windows Server 2022, an on-premises Linux node and ECS on Fargate, but not on macOS.
+Tested on Amazon Linux 2 and 2023, Windows Server 2022 and ECS on Fargate, and weekly with the latest agent on Ubuntu,
+Windows and macOS nodes outside of EC2.
 
 ## Limitations
 

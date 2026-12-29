@@ -1,19 +1,29 @@
 # Registers the runners as nodes of Systems Manager and runs the live tests
-# against them. ../e2e-aws.yml has the AWS side. It needs these variables of the
-# repository, and is skipped without them:
+# against them. The weekly run uses the latest agent, to notice if a new version
+# breaks something. ../e2e-aws.yml has the AWS side.
+#
+# It needs these variables of the repository, and is skipped without them:
 #
 #   E2E_ROLE_ARN    the WorkflowRoleArn output of the stack
 #   E2E_AWS_REGION  the region of the stack
 name: e2e
+run-name: e2e of ${{ inputs.ref || 'main' }} with agent ${{ inputs.agent-version || 'latest' }}
 
-# Never add pull requests here: their code would run with access to AWS. The role
-# only trusts the main branch as well.
+# Never trigger this by pull requests: their code would run with access to AWS.
+# The role only trusts workflows of the main branch, so start it from there.
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: '23 5 * * 1'
   workflow_dispatch:
+    inputs:
+      ref:
+        description: >-
+          What to test. It gets access to the AWS account of the tests, so review
+          pull requests first and pass the full SHA of the reviewed commit.
+        default: main
+      agent-version:
+        description: Version of the SSM agent, such as 3.3.6133.0
+        default: latest
 
 permissions: {}
 
@@ -40,12 +50,10 @@ jobs:
             target: SSM_TEST_TARGET
           - os: windows-latest
             target: SSM_TEST_WINDOWS_TARGET
-          # AWS does not support registering Macs outside of EC2.
+          # This works, although AWS only documents it for Macs in EC2.
           - os: macos-latest
             target: SSM_TEST_TARGET
-            experimental: true
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental || false }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -53,12 +61,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref || 'main' }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
-          cache-dependency-path: examples/go.sum
+          cache: false # the tested code must not write to the cache of main
       - name: Build tests
         working-directory: examples
         run: go test -c -race -o "$RUNNER_TEMP/live.test.exe" ./live
@@ -74,7 +83,7 @@ jobs:
           # minute because the image has large tools in /etc/skel.
           sudo useradd --create-home --skel "$(mktemp -d)" --shell /bin/bash ssm-user
         env: &packages
-          PACKAGES: https://amazon-ssm-${{ vars.E2E_AWS_REGION }}.s3.${{ vars.E2E_AWS_REGION }}.amazonaws.com/latest
+          PACKAGES: https://amazon-ssm-${{ vars.E2E_AWS_REGION }}.s3.${{ vars.E2E_AWS_REGION }}.amazonaws.com/${{ inputs.agent-version || 'latest' }}
       - name: Install agent (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -132,6 +141,9 @@ jobs:
             if [[ "$node" == mi-* ]]; then
               status="$(aws ssm get-connection-status --target "$node" --query Status --output text | tr -d '\r')"
               if [[ "$status" == connected ]]; then
+                version="$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$node" \
+                  --query 'InstanceInformationList[0].AgentVersion' --output text | tr -d '\r')"
+                echo "Agent $version, commit $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
                 echo "$TARGET=$node" >> "$GITHUB_ENV"
                 exit 0
               fi
@@ -157,7 +169,7 @@ jobs:
   cleanup:
     needs: test
     if: always() && needs.test.result != 'skipped'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     permissions:
       id-token: write
