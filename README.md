@@ -1,4 +1,4 @@
-# go-ssm [![Go Reference](https://pkg.go.dev/badge/github.com/bored-engineer/go-ssm.svg)](https://pkg.go.dev/github.com/bored-engineer/go-ssm)
+# ssmsession [![Go Reference](https://pkg.go.dev/badge/github.com/bored-engineer/ssmsession.svg)](https://pkg.go.dev/github.com/bored-engineer/ssmsession)
 
 A Go client for [AWS Systems Manager Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html):
 open shells, run commands, forward ports and connect to SSH servers, without the `session-manager-plugin` binary.
@@ -11,11 +11,11 @@ open shells, run commands, forward ports and connect to SSH servers, without the
 ## Usage
 
 ```bash
-go get github.com/bored-engineer/go-ssm
+go get github.com/bored-engineer/ssmsession
 ```
 
 ```go
-import ssmsession "github.com/bored-engineer/go-ssm"
+import "github.com/bored-engineer/ssmsession"
 
 client := ssmsession.New(cfg) // an aws.Config
 
@@ -65,7 +65,7 @@ tag, name or IP address, and replacing the plugin of the AWS CLI.
 `ssm:StartSession`, `ssm:ResumeSession` and `ssm:TerminateSession`, plus `kms:GenerateDataKey` if sessions are
 encrypted. Policies may also require `ssmmessages:OpenDataChannel`.
 
-The user agent of all requests includes `go-ssm/<version>`, for example to find them in CloudTrail.
+The user agent of all requests includes `ssmsession/<version>`, for example to find them in CloudTrail.
 
 ## Agent versions
 

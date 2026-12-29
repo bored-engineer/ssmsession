@@ -9,7 +9,7 @@
 // Sessions must be closed, for which [context.AfterFunc] can be used if they
 // should end with a context. The exception is [Cmd.Run], which does so itself.
 //
-// The user agent of all requests includes go-ssm and its version, for example to
+// The user agent of all requests includes ssmsession and its version, for example to
 // find them in CloudTrail.
 package ssmsession
 
@@ -34,8 +34,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
-	"github.com/bored-engineer/go-ssm/internal/datachannel"
-	"github.com/bored-engineer/go-ssm/internal/message"
+	"github.com/bored-engineer/ssmsession/internal/datachannel"
+	"github.com/bored-engineer/ssmsession/internal/message"
 	"github.com/google/uuid"
 )
 

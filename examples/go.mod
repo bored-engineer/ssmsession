@@ -1,13 +1,13 @@
-module github.com/bored-engineer/go-ssm/examples
+module github.com/bored-engineer/ssmsession/examples
 
 go 1.27.5
 
-replace github.com/bored-engineer/go-ssm => ../
+replace github.com/bored-engineer/ssmsession => ../
 
 require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.4
 	github.com/aws/aws-sdk-go-v2/service/kms v1.66.1
-	github.com/bored-engineer/go-ssm v0.0.0-00010101000000-000000000000
+	github.com/bored-engineer/ssmsession v0.0.0-00010101000000-000000000000
 	golang.org/x/term v0.49.0
 )
 

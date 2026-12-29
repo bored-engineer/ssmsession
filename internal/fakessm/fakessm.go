@@ -21,7 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
-	"github.com/bored-engineer/go-ssm/internal/message"
+	"github.com/bored-engineer/ssmsession/internal/message"
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 )

@@ -8,7 +8,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/bored-engineer/go-ssm/internal/message"
+	"github.com/bored-engineer/ssmsession/internal/message"
 )
 
 // AWS-managed session documents used by this package.

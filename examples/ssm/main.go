@@ -25,7 +25,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
-	ssmsession "github.com/bored-engineer/go-ssm"
+	"github.com/bored-engineer/ssmsession"
 	"golang.org/x/term"
 )
 

@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	modulePath    = "github.com/bored-engineer/go-ssm"
-	userAgentName = "go-ssm"
+	modulePath    = "github.com/bored-engineer/ssmsession"
+	userAgentName = "ssmsession"
 )
 
 // moduleVersion returns the version of this module in the running program.

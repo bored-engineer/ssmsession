@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	ssmsession "github.com/bored-engineer/go-ssm"
+	"github.com/bored-engineer/ssmsession"
 )
 
 const (

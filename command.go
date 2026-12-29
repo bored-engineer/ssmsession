@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bored-engineer/go-ssm/internal/message"
+	"github.com/bored-engineer/ssmsession/internal/message"
 )
 
 // ErrNoExitStatus is returned by [Cmd.Run] if the session ended without

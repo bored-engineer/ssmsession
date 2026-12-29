@@ -13,9 +13,9 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/bored-engineer/go-ssm/internal/datachannel"
-	"github.com/bored-engineer/go-ssm/internal/fakessm"
-	"github.com/bored-engineer/go-ssm/internal/message"
+	"github.com/bored-engineer/ssmsession/internal/datachannel"
+	"github.com/bored-engineer/ssmsession/internal/fakessm"
+	"github.com/bored-engineer/ssmsession/internal/message"
 )
 
 func open(t *testing.T, configure func(*fakessm.Server), cfg datachannel.Config) (*fakessm.Server, *datachannel.Channel) {

@@ -21,9 +21,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
-	ssmsession "github.com/bored-engineer/go-ssm"
-	"github.com/bored-engineer/go-ssm/internal/fakessm"
-	"github.com/bored-engineer/go-ssm/internal/message"
+	"github.com/bored-engineer/ssmsession"
+	"github.com/bored-engineer/ssmsession/internal/fakessm"
+	"github.com/bored-engineer/ssmsession/internal/message"
 )
 
 const target = "i-0123456789abcdef0"

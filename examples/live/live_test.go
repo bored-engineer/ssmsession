@@ -30,7 +30,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
-	ssmsession "github.com/bored-engineer/go-ssm"
+	"github.com/bored-engineer/ssmsession"
 )
 
 func setup(t *testing.T, optFns ...func(*ssmsession.Options)) (*ssmsession.Client, string, context.Context) {
@@ -113,7 +113,7 @@ func TestCommandCancel(t *testing.T) {
 
 func TestShell(t *testing.T) {
 	client, target, ctx := setup(t)
-	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Cols: 123, Rows: 45, Reason: "go-ssm test"})
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Cols: 123, Rows: 45, Reason: "ssmsession test"})
 	if err != nil {
 		t.Fatal(err)
 	}

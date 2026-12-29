@@ -10,7 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
-	ssmsession "github.com/bored-engineer/go-ssm"
+	"github.com/bored-engineer/ssmsession"
 )
 
 // countingKMS proves that a session negotiated a key.

@@ -1,4 +1,4 @@
-module github.com/bored-engineer/go-ssm
+module github.com/bored-engineer/ssmsession
 
 go 1.26
 

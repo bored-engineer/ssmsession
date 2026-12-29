@@ -7,7 +7,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/bored-engineer/go-ssm/internal/message"
+	"github.com/bored-engineer/ssmsession/internal/message"
 	"github.com/xtaci/smux"
 )
 
