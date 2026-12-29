@@ -20,6 +20,11 @@ import (
 
 func open(t *testing.T, configure func(*fakessm.Server), cfg datachannel.Config) (*fakessm.Server, *datachannel.Channel) {
 	t.Helper()
+	return openWrapped(t, configure, cfg, func(t datachannel.Transport) datachannel.Transport { return t })
+}
+
+func openWrapped(t *testing.T, configure func(*fakessm.Server), cfg datachannel.Config, wrap func(datachannel.Transport) datachannel.Transport) (*fakessm.Server, *datachannel.Channel) {
+	t.Helper()
 	srv := fakessm.New()
 	t.Cleanup(srv.Close)
 	srv.Handler = fakessm.Echo
@@ -41,7 +46,11 @@ func open(t *testing.T, configure func(*fakessm.Server), cfg datachannel.Config)
 			}
 			url, token = *out.StreamUrl, *out.TokenValue
 		}
-		return datachannel.DialWebsocket(ctx, datachannel.WebsocketConfig{URL: url, Token: token, ClientID: "client"})
+		transport, err := datachannel.DialWebsocket(ctx, datachannel.WebsocketConfig{URL: url, Token: token, ClientID: "client"})
+		if err != nil {
+			return nil, err
+		}
+		return wrap(transport), nil
 	}
 	ch, err := datachannel.Open(ctx, cfg)
 	if err != nil {
@@ -169,6 +178,65 @@ func TestSlowConsumer(t *testing.T) {
 	}
 	if total != n*10 || ch.CloseReason() != "done" {
 		t.Errorf("received %d bytes, reason %q", total, ch.CloseReason())
+	}
+}
+
+// stallingTransport blocks writes from when stall is closed until release is.
+type stallingTransport struct {
+	datachannel.Transport
+	stall, release chan struct{}
+}
+
+func (t *stallingTransport) Write(ctx context.Context, b []byte) error {
+	select {
+	case <-t.stall:
+		select {
+		case <-t.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	default:
+	}
+	return t.Transport.Write(ctx, b)
+}
+
+func TestSendContext(t *testing.T) {
+	t.Parallel()
+	stall, release := make(chan struct{}), make(chan struct{})
+	_, ch := openWrapped(t, nil, datachannel.Config{}, func(t datachannel.Transport) datachannel.Transport {
+		return &stallingTransport{t, stall, release}
+	})
+	close(stall)
+	send := func(data string) (time.Duration, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := ch.Send(ctx, message.Output, []byte(data))
+		return time.Since(start), err
+	}
+	time.AfterFunc(3*time.Second, func() { close(release) })
+	// The first message is queued, so it is not an error that ctx has ended.
+	if d, err := send("first"); err != nil || d > time.Second {
+		t.Errorf("Send = %v after %v", err, d)
+	}
+	if d, err := send("second"); !errors.Is(err, context.DeadlineExceeded) || d > time.Second {
+		t.Errorf("Send = %v after %v", err, d)
+	}
+	<-release
+	// Only the message that was not sent is missing.
+	if err := ch.Send(t.Context(), message.Output, []byte("third")); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	for len(got) < len("firstthird") {
+		_, b, err := ch.Receive(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, b...)
+	}
+	if string(got) != "firstthird" {
+		t.Errorf("received %q", got)
 	}
 }
 

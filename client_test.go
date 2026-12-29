@@ -697,6 +697,62 @@ func TestForwardServerFirst(t *testing.T) {
 	}
 }
 
+// TestForwardDialContext dials while the send window is full, because the
+// agent has stopped reading.
+func TestForwardDialContext(t *testing.T) {
+	var stalled atomic.Bool
+	release := make(chan struct{})
+	addr := echoServer(t)
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.Handler = fakessm.Mux(addr)
+		s.ToAgent = func(frame []byte) [][]byte {
+			if stalled.Load() {
+				<-release
+			}
+			return [][]byte{frame}
+		}
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	conn, err := f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkEcho(t, conn, 100)
+	stalled.Store(true)
+	go func() { _, _ = conn.Write(make([]byte, 2<<20)) }()
+	go func() { _, _ = io.Copy(io.Discard, conn) }()
+
+	// Dial succeeds until the window is full.
+	for err == nil {
+		dialCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		start := time.Now()
+		_, err = f.Dial(dialCtx)
+		cancel()
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("Dial = %v after %v", err, d)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("Dial = %v", err)
+	}
+
+	// The abandoned connection does not affect later ones.
+	resume()
+	conn, err = f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkEcho(t, conn, 100)
+}
+
 func TestForwardOldAgent(t *testing.T) {
 	_, client, ctx := newClient(t, func(s *fakessm.Server) {
 		port(fakessm.PortProperties)(s)

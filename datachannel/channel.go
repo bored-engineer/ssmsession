@@ -301,22 +301,24 @@ func (c *Channel) SendFlag(ctx context.Context, flag message.FlagValue) error {
 }
 
 // Send queues a single payload for reliable, ordered delivery. It blocks while
-// too many messages are unacknowledged. Success does not imply delivery, see
-// [Channel.Flush].
+// too many messages are unacknowledged. An error of ctx means that the payload
+// was not queued. Success does not imply delivery, see [Channel.Flush].
 func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte) error {
 	select {
 	case c.sendMu <- struct{}{}:
-		defer func() { <-c.sendMu }()
 	case <-c.done:
 		return c.err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	unlock := func() { <-c.sendMu }
 	if err := c.waitUnacked(ctx, window-1); err != nil {
+		unlock()
 		return err
 	}
 	if wait := c.cfg.SendInterval - time.Since(c.lastSend); wait > 0 {
 		if err := c.sleep(ctx, wait); err != nil {
+			unlock()
 			return err
 		}
 	}
@@ -337,6 +339,7 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 	}).MarshalBinary()
 	if err != nil {
 		c.mu.Unlock()
+		unlock()
 		return err
 	}
 	c.unacked = append(c.unacked, &pending{seq: c.nextSeq, frame: frame, first: now, last: now})
@@ -344,9 +347,20 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 	t := c.transport
 	c.mu.Unlock()
 
-	// A failed write is not an error: the message is retransmitted.
-	c.write(t, frame)
-	c.lastSend = time.Now()
+	// A failed write is not an error: the message is retransmitted. For the same
+	// reason there is no need to wait for a write that outlasts ctx. It is not
+	// cancelled, as that would break the connection.
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		defer unlock()
+		c.write(t, frame)
+		c.lastSend = time.Now()
+	}()
+	select {
+	case <-written:
+	case <-ctx.Done():
+	}
 	return nil
 }
 

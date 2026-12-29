@@ -215,12 +215,31 @@ func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	refused := f.refused.Load()
-	stream, err := f.mux.OpenStream()
-	if err != nil {
-		return nil, err
+	type result struct {
+		conn *muxConn
+		err  error
 	}
-	return &muxConn{Stream: stream, f: f, refused: refused}, nil
+	// OpenStream blocks while the session is stalled and has no context.
+	opened := make(chan result, 1)
+	go func() {
+		refused := f.refused.Load()
+		stream, err := f.mux.OpenStream()
+		opened <- result{&muxConn{Stream: stream, f: f, refused: refused}, err}
+	}()
+	select {
+	case r := <-opened:
+		if r.err != nil {
+			return nil, r.err
+		}
+		return r.conn, nil
+	case <-ctx.Done():
+		go func() {
+			if r := <-opened; r.err == nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 func (f *muxForwarder) close() { _ = f.mux.Close() }
