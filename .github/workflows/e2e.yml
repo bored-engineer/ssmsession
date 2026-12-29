@@ -70,6 +70,9 @@ jobs:
           sudo dpkg -i "$RUNNER_TEMP/agent.deb"
           sudo systemctl stop amazon-ssm-agent
           sudo systemctl start ssh
+          # The agent would create this user in the first session, which takes a
+          # minute because the image has large tools in /etc/skel.
+          sudo useradd --create-home --skel "$(mktemp -d)" --shell /bin/bash ssm-user
         env: &packages
           PACKAGES: https://amazon-ssm-${{ vars.E2E_AWS_REGION }}.s3.${{ vars.E2E_AWS_REGION }}.amazonaws.com/latest
       - name: Install agent (macOS)
