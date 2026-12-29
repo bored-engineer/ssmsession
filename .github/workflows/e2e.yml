@@ -37,7 +37,9 @@ defaults:
     shell: bash
 
 env:
-  NAME: ssmsession-e2e # name of the node role, without -node, and value of the Name tag
+  # Name of the node role, without -node, value of the Name tag, description of
+  # the keys and prefix of the documents.
+  NAME: ssmsession-e2e
 
 jobs:
   test:
@@ -154,6 +156,30 @@ jobs:
           exit 1
         env:
           TARGET: ${{ matrix.target }}
+      # Not shared by the jobs, so that a single one can be run again.
+      - name: Create key and documents
+        run: |
+          key="$(aws kms create-key --description "$NAME" --tags "TagKey=Name,TagValue=$NAME" \
+            --query KeyMetadata.KeyId --output text | tr -d '\r')"
+          name="$NAME-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$RUNNER_OS"
+          aws ssm create-document --name "$name-shell" --document-type Session --query DocumentDescription.Status --content '{
+            "schemaVersion": "1.0",
+            "sessionType": "Standard_Stream",
+            "inputs": {"kmsKeyId": "'"$key"'"}
+          }'
+          properties='{"commands": "{{ command }}", "runAsElevated": false, "separateOutputStream": "{{ separateOutputStream }}"}'
+          aws ssm create-document --name "$name-command" --document-type Session --query DocumentDescription.Status --content '{
+            "schemaVersion": "1.0",
+            "sessionType": "NonInteractiveCommands",
+            "inputs": {"kmsKeyId": "'"$key"'"},
+            "parameters": {
+              "command": {"type": "String"},
+              "separateOutputStream": {"type": "String", "default": "false", "allowedValues": ["true", "false"]}
+            },
+            "properties": {"linux": '"$properties"', "macos": '"$properties"', "windows": '"$properties"'}
+          }'
+          echo "SSM_TEST_KMS_SHELL_DOCUMENT=$name-shell" >> "$GITHUB_ENV"
+          echo "SSM_TEST_KMS_COMMAND_DOCUMENT=$name-command" >> "$GITHUB_ENV"
       - name: Run tests
         run: '"$RUNNER_TEMP/live.test.exe" -test.v -test.timeout 10m'
       - name: Show agent log
@@ -191,4 +217,19 @@ jobs:
             --query 'InstanceInformationList[].[InstanceId]' --output text)"
           for id in $nodes; do
             aws ssm deregister-managed-instance --instance-id "$id"
+          done
+      - name: Remove documents and keys
+        if: always()
+        run: |
+          documents="$(aws ssm list-documents --filters Key=Owner,Values=Self "Key=Name,Values=$NAME-" \
+            --query 'DocumentIdentifiers[].[Name]' --output text)"
+          for name in $documents; do
+            aws ssm delete-document --name "$name"
+          done
+          keys="$(aws kms list-keys --query 'Keys[].[KeyId]' --output text)"
+          for id in $keys; do
+            state="$(aws kms describe-key --key-id "$id" --query 'KeyMetadata.[Description,KeyState]' --output text)"
+            if [[ "$state" == "$NAME"$'\t'Enabled ]]; then
+              aws kms schedule-key-deletion --key-id "$id" --pending-window-in-days 7 --query KeyState
+            fi
           done

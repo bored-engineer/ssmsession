@@ -64,6 +64,12 @@ Resources:
                   - ssmmessages:OpenControlChannel
                   - ssmmessages:OpenDataChannel
                 Resource: '*'
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals: {aws:ResourceTag/Name: ssmsession-e2e}
+                  StringLike: {kms:EncryptionContext:aws:ssm:SessionId: ssmsession-e2e-*}
 
   # Assumed by the workflow.
   WorkflowRole:
@@ -123,6 +129,59 @@ Resources:
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:managed-instance/*'
                 Condition:
                   StringEquals: {ssm:resourceTag/Name: ssmsession-e2e}
+        # Every job creates a key and documents that use it. This is cheaper than
+        # keeping a key, as keys are not billed once their deletion is scheduled.
+        - PolicyName: encryption
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CreateTaggedKeys
+                Effect: Allow
+                Action: kms:CreateKey
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/Name: ssmsession-e2e
+                    kms:KeySpec: SYMMETRIC_DEFAULT
+                    kms:KeyOrigin: AWS_KMS
+                  Bool: {kms:MultiRegion: false}
+              - Sid: TagKeys # needed to create tagged keys
+                Effect: Allow
+                Action: kms:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals: {aws:RequestTag/Name: ssmsession-e2e}
+              - Sid: FindKeys
+                Effect: Allow
+                Action: kms:ListKeys
+                Resource: '*'
+              - Sid: DescribeKeys
+                Effect: Allow
+                Action: kms:DescribeKey
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+              - Sid: DeleteTaggedKeys
+                Effect: Allow
+                Action: kms:ScheduleKeyDeletion
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals: {aws:ResourceTag/Name: ssmsession-e2e}
+              - Sid: EncryptOwnSessions
+                Effect: Allow
+                Action: kms:GenerateDataKey
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals: {aws:ResourceTag/Name: ssmsession-e2e}
+                  StringLike: {kms:EncryptionContext:aws:ssm:SessionId: ssmsession-e2e-*}
+              - Sid: ManageDocuments
+                Effect: Allow
+                Action:
+                  - ssm:CreateDocument
+                  - ssm:DeleteDocument
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/ssmsession-e2e-*'
+              - Sid: FindDocuments
+                Effect: Allow
+                Action: ssm:ListDocuments
+                Resource: '*'
         - PolicyName: sessions
           PolicyDocument:
             Version: '2012-10-17'
@@ -131,6 +190,7 @@ Resources:
                 Effect: Allow
                 Action: ssm:StartSession
                 Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/ssmsession-e2e-*'
                   - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/SSM-SessionManagerRunShell'
                   - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartInteractiveCommand'
                   - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartNonInteractiveCommand'
