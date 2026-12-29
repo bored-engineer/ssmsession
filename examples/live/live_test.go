@@ -194,12 +194,13 @@ func TestForwardRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
+	// Agents without multiplexing end the session, possibly before Dial.
 	conn, err := f.Dial(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		_, err = conn.Read(make([]byte, 1))
 	}
-	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, ssmsession.ErrConnectionRefused) {
-		t.Errorf("Read = %v", err)
+	if !errors.Is(err, ssmsession.ErrConnectionRefused) {
+		t.Errorf("Forward = %v", err)
 	}
 }
 
@@ -286,8 +287,6 @@ func testReconnect(t *testing.T, document string) {
 		defer mu.Unlock()
 		conns[len(conns)-1].Close()
 	}
-	time.AfterFunc(500*time.Millisecond, cut)
-	time.AfterFunc(4*time.Second, cut)
 
 	// Lines are short because of the terminal's canonical mode.
 	var data bytes.Buffer
@@ -307,7 +306,11 @@ func testReconnect(t *testing.T, document string) {
 		out.Write(buf[:n])
 	}
 	go func() {
+		n := 0
 		for line := range bytes.Lines(data.Bytes()) {
+			if n++; n == 500 || n == 2000 {
+				cut()
+			}
 			if _, err := sh.Write(line); err != nil {
 				return
 			}
@@ -321,8 +324,8 @@ func testReconnect(t *testing.T, document string) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(conns) < 2 {
-		t.Error("the connection was not cut")
+	if len(conns) < 3 {
+		t.Error("the connection was not cut twice")
 	}
 	t.Logf("%d connections", len(conns))
 }

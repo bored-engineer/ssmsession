@@ -644,6 +644,92 @@ func TestForwardServe(t *testing.T) {
 	}
 }
 
+// TestForwardServerFirst uses a protocol in which the client waits for the
+// server, on connections made well after the session was started.
+func TestForwardServerFirst(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, "hello")
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	for name, version := range map[string]string{"mux": "3.3.1611.0", "basic": "3.0.196.0"} {
+		t.Run(name, func(t *testing.T) {
+			_, client, ctx := newClient(t, func(s *fakessm.Server) {
+				port(fakessm.PortProperties)(s)
+				s.AgentVersion = version
+				s.Handler = fakessm.Mux(l.Addr().String())
+				if name == "basic" {
+					s.Handler = fakessm.Basic(l.Addr().String(), false)
+				}
+			})
+			f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			time.Sleep(50 * time.Millisecond)
+			for range 3 {
+				conn, err := f.Dial(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 5)
+				if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "hello" {
+					t.Errorf("Read = %q, %v", buf, err)
+				}
+				conn.Close()
+			}
+		})
+	}
+}
+
+func TestForwardOldAgent(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.AgentVersion = "2.3.707.0"
+		s.Handler = fakessm.Basic(echoServer(t), false)
+	})
+	_, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err == nil || !strings.Contains(err.Error(), "2.3.714.0 or later") {
+		t.Errorf("Forward = %v", err)
+	}
+}
+
+func TestForwardRefusedBasic(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.AgentVersion = "3.0.196.0"
+		s.Handler = fakessm.Basic(closedPort(t), false)
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// The session may end before or after Dial.
+	conn, err := f.Dial(ctx)
+	if err == nil {
+		_, err = conn.Read(make([]byte, 1))
+	}
+	if !errors.Is(err, ssmsession.ErrConnectionRefused) {
+		t.Errorf("Forward = %v", err)
+	}
+}
+
 func TestForwardServeEndsWithSession(t *testing.T) {
 	addr := echoServer(t)
 	srv, client, ctx := newClient(t, func(s *fakessm.Server) {

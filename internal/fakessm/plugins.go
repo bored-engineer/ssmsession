@@ -137,7 +137,7 @@ func Basic(addr string, once bool) func(context.Context, *Agent) string {
 				case p.Type == message.Output:
 					if !connected {
 						if conn, err = dial(); err != nil {
-							return err.Error()
+							return "" // unlike above, no reason is given
 						}
 						connected = true
 					}

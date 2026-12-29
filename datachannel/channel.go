@@ -302,11 +302,8 @@ func (c *Channel) SendFlag(ctx context.Context, flag message.FlagValue) error {
 
 // Send queues a single payload for reliable, ordered delivery. It blocks while
 // too many messages are unacknowledged. Success does not imply delivery, see
-// [Channel.Flush]. Empty payloads are ignored.
+// [Channel.Flush].
 func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte) error {
-	if len(data) == 0 {
-		return c.Err()
-	}
 	select {
 	case c.sendMu <- struct{}{}:
 		defer func() { <-c.sendMu }()

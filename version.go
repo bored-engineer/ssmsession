@@ -8,6 +8,7 @@ import (
 
 // Features are supported by agents newer than these versions.
 var (
+	versionDisconnectFlag = []int{2, 3, 707, 0}
 	versionTerminateFlag  = []int{2, 3, 722, 0}
 	versionMux            = []int{3, 0, 196, 0}
 	versionMuxNoKeepAlive = []int{3, 1, 1511, 0}

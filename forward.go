@@ -41,8 +41,10 @@ type ForwardInput struct {
 
 // Forwarder opens connections to a single destination through one session.
 //
-// Agents up to version 3.0.196.0 only support one connection at a time. With
-// these, Dial blocks until the previous connection is closed.
+// Agents from 2.3.714.0 to 3.0.196.0 only support one connection at a time. With
+// these, Dial blocks until the previous connection is closed, and the session
+// ends if the destination refuses a connection. [ErrConnectionRefused] is then
+// only reported if the destination refused connections from the start.
 type Forwarder struct {
 	*Session
 	addr Addr
@@ -52,7 +54,8 @@ type Forwarder struct {
 	}
 }
 
-// Forward starts a port forwarding session. The destination is not contacted
+// Forward starts a port forwarding session. It needs agent 2.3.714.0 or later,
+// and AWS requires 3.1.1374.0 or later if Host is set. The destination is not contacted
 // until the first connection, except by agents without multiplexing.
 func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, error) {
 	if in.Port < 1 || in.Port > 65535 {
@@ -82,6 +85,9 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 	switch {
 	case props.Type != "LocalPortForwarding":
 		err = fmt.Errorf("ssmsession: document %q does not support port forwarding", document)
+	case !s.agentNewerThan(versionDisconnectFlag):
+		// Any connection but the first would hang.
+		err = fmt.Errorf("ssmsession: port forwarding needs agent 2.3.714.0 or later, not %q", s.Handshake().AgentVersion)
 	case s.agentNewerThan(versionMux):
 		f.impl, err = newMuxForwarder(s, f.addr)
 	default:
@@ -266,8 +272,8 @@ func (c *muxConn) RemoteAddr() net.Addr { return c.f.addr }
 
 // basicForwarder carries one connection at a time, for agents without mux
 // support. The agent reconnects to the destination when it receives the first
-// data after a DisconnectToPort flag. It does not report when the destination
-// closes a connection.
+// data after a DisconnectToPort flag, for which an empty payload is sufficient.
+// It does not report when the destination closes a connection.
 type basicForwarder struct {
 	s    *Session
 	addr Addr
@@ -275,12 +281,29 @@ type basicForwarder struct {
 
 	mu  sync.Mutex
 	cur net.Conn // inner end of the current connection
+	eof bool     // set once receive has returned
 }
 
 func newBasicForwarder(s *Session, addr Addr) *basicForwarder {
 	f := &basicForwarder{s: s, addr: addr, slot: make(chan struct{}, 1)}
 	go f.receive()
+	// The agent has already connected. Until the first Dial that connection may
+	// time out, or its data arrive without a reader, so do not use it.
+	f.slot <- struct{}{}
+	go f.disconnect()
 	return f
+}
+
+// disconnect closes the agent's connection and releases the slot.
+func (f *basicForwarder) disconnect() {
+	// The acknowledgement implies that the agent closed its connection, so data
+	// of this connection can't be mistaken for that of the next.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if f.s.ch.SendFlag(ctx, message.DisconnectToPort) == nil {
+		_ = f.s.ch.Flush(ctx)
+	}
+	<-f.slot
 }
 
 func (f *basicForwarder) receive() {
@@ -290,6 +313,7 @@ func (f *basicForwarder) receive() {
 		n, err := r.Read(buf)
 		f.mu.Lock()
 		cur := f.cur
+		f.eof = err != nil
 		f.mu.Unlock()
 		if err != nil {
 			if cur != nil {
@@ -315,6 +339,7 @@ func (f *basicForwarder) dial(ctx context.Context) (net.Conn, error) {
 	outer, inner := net.Pipe()
 	f.mu.Lock()
 	f.cur = inner
+	eof := f.eof
 	f.mu.Unlock()
 	c := &basicConn{Conn: outer, f: f}
 	go func() {
@@ -323,15 +348,17 @@ func (f *basicForwarder) dial(ctx context.Context) (net.Conn, error) {
 		f.mu.Lock()
 		f.cur = nil
 		f.mu.Unlock()
-		// The acknowledgement implies that the agent closed its connection,
-		// so data of this connection can't be mistaken for that of the next.
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		if f.s.ch.SendFlag(ctx, message.DisconnectToPort) == nil {
-			_ = f.s.ch.Flush(ctx)
-		}
-		<-f.slot
+		f.disconnect()
 	}()
+	if eof {
+		_ = c.Close()
+		return nil, f.s.closedError()
+	}
+	// Connect now, the destination may be the first to send.
+	if err := f.s.ch.Send(ctx, message.Output, nil); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
 	return c, nil
 }
 

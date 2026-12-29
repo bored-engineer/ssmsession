@@ -231,7 +231,9 @@ func (s *Session) closedError() error {
 	if err == nil || err == io.EOF {
 		err = io.ErrUnexpectedEOF
 	}
-	if reason := s.CloseReason(); reason != "" {
+	if reason := s.CloseReason(); strings.Contains(reason, "Unable to connect to specified port") {
+		return fmt.Errorf("%w: session %s closed: %s: %w", ErrConnectionRefused, s.id, reason, err)
+	} else if reason != "" {
 		return fmt.Errorf("ssmsession: session %s closed: %s: %w", s.id, reason, err)
 	}
 	return fmt.Errorf("ssmsession: session %s closed: %w", s.id, err)

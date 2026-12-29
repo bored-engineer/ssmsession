@@ -38,6 +38,8 @@ func (e *ExitError) Error() string { return "ssmsession: exit status " + strconv
 // started at the same time on one node may fail with "The user name or password
 // is incorrect" before running the command.
 //
+// AWS requires agent 3.1.1511.0 or later, or 3.0.1124.0 with MergeOutput.
+//
 // A Cmd must be created with [Client.Command].
 type Cmd struct {
 	// Target is the managed node, see [ShellInput].
@@ -49,8 +51,8 @@ type Cmd struct {
 	Stdout, Stderr io.Writer
 	// MergeOutput requests the agent's legacy mode, in which stderr is sent as
 	// stdout. The exit status is not reported in this mode, so Run returns nil
-	// regardless of it. It is needed for documents and agents that do not
-	// support separate output streams.
+	// regardless of it. It is needed for documents that do not support separate
+	// output streams, and for agents older than 3.1.1511.0.
 	MergeOutput bool
 	// DocumentName defaults to AWS-StartNonInteractiveCommand.
 	DocumentName string
