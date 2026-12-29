@@ -1,0 +1,149 @@
+package ssmsession
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"strconv"
+	"strings"
+
+	"github.com/bored-engineer/go-ssm/message"
+)
+
+// ErrNoExitStatus is returned by [Cmd.Run] if the session ended without
+// reporting the exit status of the command.
+var ErrNoExitStatus = errors.New("ssmsession: command ended without an exit status")
+
+// ExitError is returned by [Cmd.Run] if the command exits unsuccessfully.
+type ExitError struct {
+	Code int
+	// Stderr is only set by [Cmd.Output], and only if Cmd.Stderr was nil.
+	Stderr []byte
+}
+
+func (e *ExitError) Error() string { return "ssmsession: exit status " + strconv.Itoa(e.Code) }
+
+// Cmd is a non-interactive command, modeled after [exec.Cmd]. The agent does
+// not support standard input for these, use [Client.Shell] if it is needed.
+//
+// The agent treats output as UTF-8 text and may alter other data, so binary
+// output should be encoded, for example with base64.
+//
+// A Cmd must be created with [Client.Command].
+type Cmd struct {
+	// Target is the managed node, see [ShellInput].
+	Target string
+	// Command is interpreted by the remote shell.
+	Command string
+	// Stdout and Stderr receive the output. They are never written to
+	// concurrently. Output is discarded if they are nil.
+	Stdout, Stderr io.Writer
+	// MergeOutput requests the agent's legacy mode, in which stderr is sent as
+	// stdout. The exit status is not reported in this mode, so Run returns nil
+	// regardless of it. It is needed for documents and agents that do not
+	// support separate output streams.
+	MergeOutput bool
+	// DocumentName defaults to AWS-StartNonInteractiveCommand.
+	DocumentName string
+	// Parameters are additional document parameters.
+	Parameters map[string][]string
+	// Reason is recorded in the session history.
+	Reason string
+
+	client *Client
+}
+
+// Command returns a [Cmd] to run command on target.
+func (c *Client) Command(target, command string) *Cmd {
+	return &Cmd{Target: target, Command: command, client: c}
+}
+
+// Run runs the command and waits for it to complete. Cancelling ctx terminates
+// the session, which kills the command. A Cmd may be run several times.
+func (c *Cmd) Run(ctx context.Context) (err error) {
+	document := c.DocumentName
+	if document == "" {
+		document = documentNonInteractive
+	}
+	params := withParameter(maps.Clone(c.Parameters), "command", c.Command)
+	if !c.MergeOutput {
+		params = withParameter(params, "separateOutputStream", "true")
+	}
+	s, err := c.client.start(ctx, startInput(c.Target, document, c.Reason, params), message.NonInteractiveCommands)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+
+	exited, code := false, 0
+	for {
+		typ, data, err := s.Receive(ctx)
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			return err
+		}
+		var w io.Writer
+		switch typ {
+		case message.Output:
+			w = c.Stdout
+		case message.StdErr:
+			w = c.Stderr
+		case message.ExitCode:
+			if code, err = parseExitCode(data); err != nil {
+				return err
+			}
+			exited = true
+		}
+		if w != nil {
+			if _, err := w.Write(data); err != nil {
+				return err
+			}
+		}
+	}
+	switch {
+	case exited && code != 0:
+		return &ExitError{Code: code}
+	case !exited && !c.MergeOutput:
+		return fmt.Errorf("%w: %w", ErrNoExitStatus, s.closedError())
+	}
+	return nil
+}
+
+// Output runs the command and returns its standard output.
+func (c *Cmd) Output(ctx context.Context) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := *c
+	cmd.Stdout = &stdout
+	if c.Stderr == nil {
+		cmd.Stderr = &stderr
+	}
+	err := cmd.Run(ctx)
+	if exit := (*ExitError)(nil); errors.As(err, &exit) {
+		exit.Stderr = stderr.Bytes()
+	}
+	return stdout.Bytes(), err
+}
+
+// CombinedOutput runs the command and returns its combined standard output and
+// standard error.
+func (c *Cmd) CombinedOutput(ctx context.Context) ([]byte, error) {
+	var buf bytes.Buffer
+	cmd := *c
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	err := cmd.Run(ctx)
+	return buf.Bytes(), err
+}
+
+// parseExitCode parses the agent's "EXIT_CODE: <n>" payload.
+func parseExitCode(b []byte) (int, error) {
+	s, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "EXIT_CODE:")
+	code, err := strconv.Atoi(strings.TrimSpace(s))
+	if !ok || err != nil {
+		return 0, fmt.Errorf("ssmsession: malformed exit code payload %q", b)
+	}
+	return code, nil
+}

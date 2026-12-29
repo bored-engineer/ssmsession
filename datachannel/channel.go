@@ -1,0 +1,862 @@
+// Package datachannel implements the reliable, ordered message stream between
+// a client and the SSM agent on top of an unreliable [Transport]. It handles
+// the handshake, acknowledgement, retransmission, reordering, optional KMS
+// encryption and reconnection.
+package datachannel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/bored-engineer/go-ssm/message"
+	"github.com/google/uuid"
+)
+
+const (
+	// DefaultClientVersion is the session-manager-plugin version reported to
+	// the agent. The agent enables features based on it, such as port
+	// multiplexing (1.1.70) and separate stderr (1.2.312).
+	DefaultClientVersion = "1.3.0.0"
+
+	// maxPayload is the largest Output payload sent in a single message.
+	maxPayload = 1024
+	// window bounds the unacknowledged messages in each direction.
+	window = 1024
+
+	initialRTO   = 200 * time.Millisecond
+	maxRTO       = time.Second
+	resendTick   = 50 * time.Millisecond
+	writeTimeout = 30 * time.Second
+	dialTimeout  = 30 * time.Second
+	minBackoff   = 100 * time.Millisecond
+	maxBackoff   = 5 * time.Second
+	// A connection that lived this long resets the reconnect backoff.
+	healthyAfter = 10 * time.Second
+)
+
+var (
+	// ErrClosed is returned after [Channel.Close].
+	ErrClosed = errors.New("datachannel: closed")
+	// ErrUnacknowledged is returned when the agent stops acknowledging
+	// messages for longer than [Config.ResendTimeout].
+	ErrUnacknowledged = errors.New("datachannel: timed out waiting for acknowledgement")
+)
+
+type permanentError struct{ error }
+
+func (e permanentError) Unwrap() error { return e.error }
+
+// Permanent wraps an error returned by [Config.Connect] to stop further
+// connection attempts.
+func Permanent(err error) error { return permanentError{err} }
+
+// Config configures a [Channel].
+type Config struct {
+	// Connect opens an authenticated transport. resume is false for the
+	// first connection and true once an earlier connection was established.
+	// It is retried with backoff unless it returns a [Permanent] error.
+	Connect func(ctx context.Context, resume bool) (Transport, error)
+	// DataKey generates a 64 byte data key with the KMS key requested by the
+	// agent. If nil, sessions that require encryption fail.
+	DataKey func(ctx context.Context, keyID string) (plaintext, ciphertext []byte, err error)
+	// ClientVersion defaults to [DefaultClientVersion].
+	ClientVersion string
+	// Logger defaults to discarding all records. Payloads are never logged.
+	Logger *slog.Logger
+
+	// SendInterval is the minimum delay between data messages. It defaults to
+	// 1ms, matching the official plugin and agent. Negative disables pacing.
+	SendInterval time.Duration
+	// PingInterval is the interval of websocket pings. It defaults to 1m.
+	PingInterval time.Duration
+	// ReconnectTimeout bounds the time spent re-establishing a lost
+	// connection. It defaults to 1m.
+	ReconnectTimeout time.Duration
+	// ResendTimeout bounds the time a message may stay unacknowledged while
+	// connected. It defaults to 5m.
+	ResendTimeout time.Duration
+}
+
+// Handshake is the information negotiated when a channel is opened.
+type Handshake struct {
+	// AgentVersion is empty if the agent skipped the handshake.
+	AgentVersion string
+	// SessionType is [message.StandardStream] if the agent skipped the
+	// handshake.
+	SessionType message.SessionType
+	// Properties are the properties of the session document.
+	Properties json.RawMessage
+	// CustomerMessage is an informational message for the user.
+	CustomerMessage string
+	// Encrypted reports whether payloads are encrypted with a KMS data key in
+	// addition to TLS.
+	Encrypted bool
+}
+
+type payload struct {
+	typ  message.PayloadType
+	data []byte
+}
+
+type pending struct {
+	seq      int64
+	frame    []byte
+	first    time.Time // first transmission on the current transport
+	last     time.Time // latest transmission
+	attempts int
+}
+
+// Channel is an open data channel. Its methods may be called concurrently.
+type Channel struct {
+	cfg    Config
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	recv    chan payload
+	blocked atomic.Bool // the read loop is waiting for Receive
+	// activity changes whenever the read loop makes progress.
+	activity atomic.Uint64
+
+	ready     chan struct{} // closed once handshake is final
+	handshake Handshake
+
+	sendMu   chan struct{} // serializes sequence number assignment
+	lastSend time.Time     // guarded by sendMu
+
+	mu        sync.Mutex
+	transport Transport // nil while disconnected
+	nextSeq   int64
+	unacked   []*pending // ordered by seq
+	acked     chan struct{}
+	cipher    *sessionCipher
+	rto       rtoEstimator
+
+	// Owned by the read loop.
+	acks         chan []byte // to the current transport
+	expected     int64
+	reorder      map[int64]*message.Message
+	sawHandshake bool
+	isReady      bool
+
+	done   chan struct{}
+	once   sync.Once
+	err    error // valid once done is closed
+	reason string
+}
+
+// Open connects and waits for the handshake to complete. ctx only governs
+// Open, use [Channel.Close] to release the channel.
+func Open(ctx context.Context, cfg Config) (*Channel, error) {
+	if cfg.Connect == nil {
+		return nil, errors.New("datachannel: Config.Connect is required")
+	}
+	if cfg.ClientVersion == "" {
+		cfg.ClientVersion = DefaultClientVersion
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	setDefault(&cfg.SendInterval, time.Millisecond)
+	setDefault(&cfg.PingInterval, time.Minute)
+	setDefault(&cfg.ReconnectTimeout, time.Minute)
+	setDefault(&cfg.ResendTimeout, 5*time.Minute)
+
+	c := &Channel{
+		cfg:     cfg,
+		recv:    make(chan payload, window),
+		ready:   make(chan struct{}),
+		sendMu:  make(chan struct{}, 1),
+		acked:   make(chan struct{}),
+		rto:     newRTOEstimator(),
+		reorder: make(map[int64]*message.Message),
+		done:    make(chan struct{}),
+	}
+	c.ctx, c.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	c.wg.Go(c.run)
+	c.wg.Go(c.resendLoop)
+
+	select {
+	case <-c.ready:
+		return c, nil
+	case <-c.done:
+		c.wg.Wait()
+		if c.err == io.EOF {
+			return nil, fmt.Errorf("datachannel: session closed during handshake: %q", c.reason)
+		}
+		return nil, c.err
+	case <-ctx.Done():
+		_ = c.Close()
+		return nil, ctx.Err()
+	}
+}
+
+func setDefault(d *time.Duration, v time.Duration) {
+	if *d == 0 {
+		*d = v
+	}
+}
+
+// Handshake returns the negotiated session information.
+func (c *Channel) Handshake() Handshake { return c.handshake }
+
+// Done is closed when the channel is no longer usable.
+func (c *Channel) Done() <-chan struct{} { return c.done }
+
+// Err returns nil until Done is closed. It then returns [io.EOF] if the
+// session was ended by the remote side, [ErrClosed] after Close, or the error
+// that broke the channel.
+func (c *Channel) Err() error {
+	select {
+	case <-c.done:
+		return c.err
+	default:
+		return nil
+	}
+}
+
+// CloseReason returns the message sent by the remote side when it ended the
+// session, if any.
+func (c *Channel) CloseReason() string {
+	select {
+	case <-c.done:
+		return c.reason
+	default:
+		return ""
+	}
+}
+
+// Close releases the channel without ending the session or waiting for
+// unacknowledged messages, see [Channel.Flush].
+func (c *Channel) Close() error {
+	c.finish(ErrClosed, "")
+	c.wg.Wait()
+	return nil
+}
+
+func (c *Channel) finish(err error, reason string) {
+	c.once.Do(func() {
+		c.err, c.reason = err, reason
+		close(c.done)
+		c.cancel()
+	})
+}
+
+// Receive returns the next payload sent by the agent. Payloads that arrived
+// before the channel ended are returned before its error. The caller owns the
+// returned slice. A caller that stops receiving eventually stalls the agent.
+func (c *Channel) Receive(ctx context.Context) (message.PayloadType, []byte, error) {
+	select {
+	case p, ok := <-c.recv:
+		if !ok {
+			return 0, nil, c.err
+		}
+		return p.typ, p.data, nil
+	case <-ctx.Done():
+		return 0, nil, ctx.Err()
+	}
+}
+
+// Write sends p as [message.Output] payloads. It implements [io.Writer].
+func (c *Channel) Write(p []byte) (n int, err error) {
+	for len(p) > 0 {
+		chunk := p[:min(len(p), maxPayload)]
+		if err := c.Send(context.Background(), message.Output, chunk); err != nil {
+			return n, err
+		}
+		n += len(chunk)
+		p = p[len(chunk):]
+	}
+	return n, nil
+}
+
+// SendFlag sends a [message.Flag] payload.
+func (c *Channel) SendFlag(ctx context.Context, flag message.FlagValue) error {
+	b, err := flag.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	return c.Send(ctx, message.Flag, b)
+}
+
+// Send queues a single payload for reliable, ordered delivery. It blocks while
+// too many messages are unacknowledged. Success does not imply delivery, see
+// [Channel.Flush]. Empty payloads are ignored.
+func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte) error {
+	if len(data) == 0 {
+		return c.Err()
+	}
+	select {
+	case c.sendMu <- struct{}{}:
+		defer func() { <-c.sendMu }()
+	case <-c.done:
+		return c.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := c.waitUnacked(ctx, window-1); err != nil {
+		return err
+	}
+	if wait := c.cfg.SendInterval - time.Since(c.lastSend); wait > 0 {
+		if err := c.sleep(ctx, wait); err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	if c.cipher != nil && typ == message.Output {
+		data = c.cipher.seal(data)
+	}
+	now := time.Now()
+	frame, err := (&message.Message{
+		Type:           message.InputStreamData,
+		SchemaVersion:  1,
+		CreatedDate:    now,
+		SequenceNumber: c.nextSeq,
+		ID:             uuid.New(),
+		PayloadType:    typ,
+		Payload:        data,
+	}).MarshalBinary()
+	if err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	c.unacked = append(c.unacked, &pending{seq: c.nextSeq, frame: frame, first: now, last: now})
+	c.nextSeq++
+	t := c.transport
+	c.mu.Unlock()
+
+	// A failed write is not an error: the message is retransmitted.
+	c.write(t, frame)
+	c.lastSend = time.Now()
+	return nil
+}
+
+// Flush blocks until the agent acknowledged every message sent so far.
+func (c *Channel) Flush(ctx context.Context) error { return c.waitUnacked(ctx, 0) }
+
+func (c *Channel) waitUnacked(ctx context.Context, limit int) error {
+	for {
+		c.mu.Lock()
+		n, acked := len(c.unacked), c.acked
+		c.mu.Unlock()
+		if err := c.Err(); err != nil {
+			return err
+		}
+		if n <= limit {
+			return nil
+		}
+		select {
+		case <-acked:
+		case <-c.done:
+			return c.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *Channel) sleep(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-c.done:
+		return c.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// write sends a frame if connected. On failure it closes the transport, which
+// makes the read loop reconnect.
+func (c *Channel) write(t Transport, frame []byte) {
+	if t == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, writeTimeout)
+	defer cancel()
+	if err := t.Write(ctx, frame); err != nil {
+		_ = t.Close()
+	}
+}
+
+// run owns the transport and the receive side.
+func (c *Channel) run() {
+	defer close(c.recv)
+	var (
+		attempt   int
+		downSince = time.Now()
+		resume    bool
+	)
+	for {
+		if attempt > 0 {
+			backoff := min(minBackoff<<min(attempt-1, 10), maxBackoff)
+			if c.sleep(c.ctx, backoff/2+rand.N(backoff/2)) != nil {
+				return
+			}
+		}
+		attempt++
+
+		ctx, cancel := context.WithTimeout(c.ctx, dialTimeout)
+		t, err := c.cfg.Connect(ctx, resume)
+		cancel()
+		if err == nil {
+			resume = true
+			connected := time.Now()
+			var received bool
+			received, err = c.serve(t)
+			_ = t.Close()
+			if received || time.Since(connected) > healthyAfter {
+				attempt, downSince = 1, time.Now()
+			}
+		}
+		if c.Err() != nil {
+			return
+		}
+		c.cfg.Logger.Debug("data channel disconnected", "error", err, "attempt", attempt)
+		if permanent := (permanentError{}); errors.As(err, &permanent) {
+			c.finish(fmt.Errorf("datachannel: connecting: %w", err), "")
+			return
+		}
+		if time.Since(downSince) > c.cfg.ReconnectTimeout {
+			c.finish(fmt.Errorf("datachannel: giving up after %d connection attempts: %w", attempt, err), "")
+			return
+		}
+	}
+}
+
+// serve reads from t until it fails or the channel is done.
+func (c *Channel) serve(t Transport) (received bool, err error) {
+	// Publish the transport together with a snapshot of everything the agent
+	// may have missed, later messages are written by Send itself.
+	c.mu.Lock()
+	c.transport = t
+	now := time.Now()
+	missed := make([][]byte, len(c.unacked))
+	for i, p := range c.unacked {
+		p.first, p.last = now, now
+		p.attempts++
+		missed[i] = p.frame
+	}
+	c.mu.Unlock()
+
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer func() {
+		c.mu.Lock()
+		c.transport = nil
+		c.mu.Unlock()
+		cancel()
+		_ = t.Close()
+		wg.Wait()
+	}()
+	wg.Go(func() {
+		for _, frame := range missed {
+			if ctx.Err() != nil {
+				return
+			}
+			c.write(t, frame)
+		}
+	})
+	wg.Go(func() { c.pingLoop(ctx, t) })
+	// Acknowledgements are written by another goroutine because reading must
+	// never wait for writing: if the peer does the same, both sides deadlock
+	// once the socket buffers are full.
+	acks := make(chan []byte, window)
+	c.acks = acks
+	wg.Go(func() {
+		for {
+			select {
+			case frame := <-acks:
+				c.write(t, frame)
+			case <-ctx.Done():
+				return
+			}
+		}
+	})
+
+	for {
+		b, err := t.Read(ctx)
+		if err != nil {
+			return received, err
+		}
+		c.activity.Add(1)
+		var m message.Message
+		if err := m.UnmarshalBinary(b); err != nil {
+			c.cfg.Logger.Warn("dropping malformed message", "error", err)
+			continue
+		}
+		received = true
+		if err := c.handle(&m); err != nil {
+			c.finish(err, "")
+		}
+		if err := c.Err(); err != nil {
+			return received, err
+		}
+	}
+}
+
+func (c *Channel) pingLoop(ctx context.Context, t Transport) {
+	if c.cfg.PingInterval < 0 {
+		return
+	}
+	ticker := time.NewTicker(c.cfg.PingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		pctx, cancel := context.WithTimeout(ctx, min(c.cfg.PingInterval, 15*time.Second))
+		activity := c.activity.Load()
+		err := t.Ping(pctx)
+		cancel()
+		// A missing pong only means that the connection is dead if the read
+		// loop was idle: it may be queued behind data, or not have been read
+		// because the consumer is slow.
+		if err != nil && ctx.Err() == nil && !c.blocked.Load() && c.activity.Load() == activity {
+			c.cfg.Logger.Debug("ping failed", "error", err)
+			_ = t.Close()
+			return
+		}
+	}
+}
+
+// resendLoop retransmits the oldest unacknowledged message. The receiver
+// buffers and acknowledges messages that arrive out of order, so any message
+// that is really missing eventually becomes the oldest.
+func (c *Channel) resendLoop() {
+	ticker := time.NewTicker(resendTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-ticker.C:
+		}
+		// Acknowledgements are not seen while waiting for the consumer.
+		if c.blocked.Load() {
+			continue
+		}
+		now := time.Now()
+		c.mu.Lock()
+		if c.transport == nil || len(c.unacked) == 0 || now.Sub(c.unacked[0].last) < c.rto.timeout {
+			c.mu.Unlock()
+			continue
+		}
+		p, t := c.unacked[0], c.transport
+		expired := now.Sub(p.first) > c.cfg.ResendTimeout
+		p.last = now
+		p.attempts++
+		c.rto.backoff()
+		c.mu.Unlock()
+		if expired {
+			c.finish(ErrUnacknowledged, "")
+			return
+		}
+		c.write(t, p.frame)
+	}
+}
+
+func (c *Channel) handle(m *message.Message) error {
+	switch m.Type {
+	case message.OutputStreamData:
+		return c.handleOutput(m)
+	case message.Acknowledge:
+		var ack message.AcknowledgeContent
+		if err := json.Unmarshal(m.Payload, &ack); err != nil {
+			c.cfg.Logger.Warn("dropping malformed acknowledgement", "error", err)
+			return nil
+		}
+		c.handleAck(ack.SequenceNumber)
+	case message.ChannelClosed:
+		var closed message.ChannelClosedContent
+		if err := json.Unmarshal(m.Payload, &closed); err != nil {
+			c.cfg.Logger.Warn("malformed channel_closed message", "error", err)
+		}
+		c.finish(io.EOF, closed.Output)
+	case message.StartPublication, message.PausePublication:
+		// The official plugin ignores these too: retransmission covers
+		// messages sent while the agent is away.
+	default:
+		c.cfg.Logger.Debug("ignoring message", "type", m.Type)
+	}
+	return nil
+}
+
+func (c *Channel) handleAck(seq int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, p := range c.unacked {
+		if p.seq != seq {
+			continue
+		}
+		// The round trip of a retransmitted message is ambiguous.
+		if p.attempts == 0 {
+			c.rto.sample(time.Since(p.last))
+		}
+		c.unacked = append(c.unacked[:i], c.unacked[i+1:]...)
+		close(c.acked)
+		c.acked = make(chan struct{})
+		return
+	}
+}
+
+func (c *Channel) handleOutput(m *message.Message) error {
+	switch ahead := m.SequenceNumber - c.expected; {
+	case ahead < 0:
+		// A duplicate, the earlier acknowledgement may have been lost.
+		c.ack(m)
+		return nil
+	case ahead > window:
+		return nil // the agent will retransmit it
+	case ahead > 0:
+		c.reorder[m.SequenceNumber] = m
+		c.ack(m)
+		return nil
+	}
+	c.ack(m)
+	for ok := true; ok; m, ok = c.reorder[c.expected] {
+		delete(c.reorder, m.SequenceNumber)
+		c.expected++
+		if err := c.process(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Channel) ack(m *message.Message) {
+	content, err := json.Marshal(message.AcknowledgeContent{
+		MessageType:         m.Type,
+		MessageID:           m.ID.String(),
+		SequenceNumber:      m.SequenceNumber,
+		IsSequentialMessage: true,
+	})
+	if err != nil {
+		return
+	}
+	frame, err := (&message.Message{
+		Type:          message.Acknowledge,
+		SchemaVersion: 1,
+		CreatedDate:   time.Now(),
+		Flags:         message.FlagSYN | message.FlagFIN,
+		ID:            uuid.New(),
+		Payload:       content,
+	}).MarshalBinary()
+	if err != nil {
+		return
+	}
+	select {
+	case c.acks <- frame:
+	default:
+		// Dropped, the agent retransmits the message and gets another one.
+	}
+}
+
+// process handles a stream data message that is in sequence.
+func (c *Channel) process(m *message.Message) error {
+	switch m.PayloadType {
+	case message.HandshakeRequest:
+		if c.isReady || c.sawHandshake {
+			return nil // the handshake can't be renegotiated
+		}
+		c.sawHandshake = true
+		return c.handleHandshakeRequest(m.Payload)
+	case message.EncChallengeRequest:
+		if c.isReady {
+			return nil
+		}
+		return c.handleChallenge(m.Payload)
+	case message.HandshakeComplete:
+		if c.isReady {
+			return nil
+		}
+		var complete message.HandshakeCompletePayload
+		if err := json.Unmarshal(m.Payload, &complete); err != nil {
+			return fmt.Errorf("datachannel: malformed handshake complete: %w", err)
+		}
+		if c.handshake.SessionType == "" {
+			return errors.New("datachannel: the agent did not report a session type")
+		}
+		c.handshake.CustomerMessage = complete.CustomerMessage
+		c.setReady()
+		return nil
+	}
+
+	data := m.Payload
+	switch m.PayloadType {
+	case message.Output, message.StdErr, message.ExitCode:
+		if c.cipher != nil {
+			var err error
+			if data, err = c.cipher.open(data); err != nil {
+				return fmt.Errorf("datachannel: decrypting message %d: %w", m.SequenceNumber, err)
+			}
+		}
+	}
+	if !c.isReady && !c.sawHandshake {
+		// Agents skip the handshake for shells that need no encryption.
+		c.handshake.SessionType = message.StandardStream
+		c.setReady()
+	}
+	select {
+	case c.recv <- payload{m.PayloadType, data}:
+		return nil
+	default:
+	}
+	c.blocked.Store(true)
+	select {
+	case c.recv <- payload{m.PayloadType, data}:
+	case <-c.done:
+	}
+	// The agent may have acknowledged messages in the meantime, so restart
+	// their timeouts before the acknowledgements are read.
+	c.mu.Lock()
+	for _, p := range c.unacked {
+		p.first = time.Now()
+	}
+	c.mu.Unlock()
+	c.activity.Add(1)
+	c.blocked.Store(false)
+	return nil
+}
+
+func (c *Channel) setReady() {
+	c.isReady = true
+	close(c.ready)
+}
+
+func (c *Channel) handleHandshakeRequest(b []byte) error {
+	var req message.HandshakeRequestPayload
+	if err := json.Unmarshal(b, &req); err != nil {
+		return fmt.Errorf("datachannel: malformed handshake request: %w", err)
+	}
+	c.handshake.AgentVersion = req.AgentVersion
+	resp := message.HandshakeResponsePayload{
+		ClientVersion:          c.cfg.ClientVersion,
+		ProcessedClientActions: []message.ProcessedClientAction{},
+	}
+	var errs []error
+	for _, action := range req.RequestedClientActions {
+		result := message.ProcessedClientAction{ActionType: action.ActionType, ActionStatus: message.ActionSuccess}
+		var err error
+		switch action.ActionType {
+		case message.ActionSessionType:
+			err = c.setSessionType(action.ActionParameters)
+		case message.ActionKMSEncryption:
+			result.ActionResult, err = c.setupEncryption(action.ActionParameters)
+		default:
+			result.ActionStatus = message.ActionUnsupported
+			err = errors.New("unsupported action")
+		}
+		if err != nil {
+			err = fmt.Errorf("handshake action %s: %w", action.ActionType, err)
+			if result.ActionStatus == message.ActionSuccess {
+				result.ActionStatus = message.ActionFailed
+			}
+			result.ActionResult = nil
+			result.Error = err.Error()
+			resp.Errors = append(resp.Errors, result.Error)
+			errs = append(errs, err)
+		}
+		resp.ProcessedClientActions = append(resp.ProcessedClientActions, result)
+	}
+	if err := c.sendJSON(message.HandshakeResponse, resp); err != nil {
+		return err
+	}
+	// The agent cancels the session if any action failed.
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("datachannel: %w", err)
+	}
+	return nil
+}
+
+func (c *Channel) setSessionType(params json.RawMessage) error {
+	var req message.SessionTypeRequest
+	if err := json.Unmarshal(params, &req); err != nil {
+		return err
+	}
+	switch req.SessionType {
+	case message.StandardStream, message.InteractiveCommands, message.NonInteractiveCommands, message.Port:
+		c.handshake.SessionType, c.handshake.Properties = req.SessionType, req.Properties
+		return nil
+	default:
+		return fmt.Errorf("unknown session type %q", req.SessionType)
+	}
+}
+
+func (c *Channel) setupEncryption(params json.RawMessage) (any, error) {
+	if c.cfg.DataKey == nil {
+		return nil, errors.New("the session requires KMS encryption but no KMS client is configured")
+	}
+	var req message.KMSEncryptionRequest
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, err
+	}
+	plaintext, ciphertext, err := c.cfg.DataKey(c.ctx, req.KMSKeyID)
+	if err != nil {
+		return nil, fmt.Errorf("generating data key: %w", err)
+	}
+	cipher, err := newSessionCipher(plaintext)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.cipher = cipher
+	c.mu.Unlock()
+	c.handshake.Encrypted = true
+	return message.KMSEncryptionResponse{KMSCipherTextKey: ciphertext}, nil
+}
+
+// handleChallenge proves possession of the data key.
+func (c *Channel) handleChallenge(b []byte) error {
+	var challenge message.EncryptionChallenge
+	if err := json.Unmarshal(b, &challenge); err != nil {
+		return fmt.Errorf("datachannel: malformed encryption challenge: %w", err)
+	}
+	if c.cipher == nil {
+		return errors.New("datachannel: received an encryption challenge without a key")
+	}
+	plaintext, err := c.cipher.open(challenge.Challenge)
+	if err != nil {
+		return fmt.Errorf("datachannel: decrypting challenge: %w", err)
+	}
+	return c.sendJSON(message.EncChallengeResponse, message.EncryptionChallenge{Challenge: c.cipher.seal(plaintext)})
+}
+
+func (c *Channel) sendJSON(typ message.PayloadType, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return c.Send(c.ctx, typ, b)
+}
+
+// rtoEstimator computes the retransmission timeout as in RFC 6298, with the
+// bounds used by the official plugin.
+type rtoEstimator struct {
+	srtt, rttvar, timeout time.Duration
+}
+
+func newRTOEstimator() rtoEstimator {
+	return rtoEstimator{srtt: initialRTO / 2, timeout: initialRTO}
+}
+
+func (e *rtoEstimator) sample(rtt time.Duration) {
+	e.rttvar += ((e.srtt - rtt).Abs() - e.rttvar) / 4
+	e.srtt += (rtt - e.srtt) / 8
+	e.timeout = min(e.srtt+max(10*time.Millisecond, 4*e.rttvar), maxRTO)
+}
+
+func (e *rtoEstimator) backoff() { e.timeout = min(2*e.timeout, maxRTO) }

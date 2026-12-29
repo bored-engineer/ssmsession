@@ -1,0 +1,142 @@
+package ssmsession
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/bored-engineer/go-ssm/message"
+)
+
+// AWS-managed session documents used by this package.
+const (
+	documentInteractive    = "AWS-StartInteractiveCommand"
+	documentNonInteractive = "AWS-StartNonInteractiveCommand"
+	documentSSH            = "AWS-StartSSHSession"
+	documentPort           = "AWS-StartPortForwardingSession"
+	documentRemotePort     = "AWS-StartPortForwardingSessionToRemoteHost"
+)
+
+// ShellInput configures [Client.Shell].
+type ShellInput struct {
+	// Target is the managed node, such as an EC2 instance ID, a hybrid node
+	// ID or ecs:<cluster>_<task>_<runtime ID>.
+	Target string
+	// Command is run instead of a login shell if set.
+	Command string
+	// Cols and Rows are the initial terminal size, if set.
+	Cols, Rows int
+	// DocumentName overrides the session document. It defaults to
+	// AWS-StartInteractiveCommand if Command is set, and otherwise to the
+	// account's Session Manager preferences.
+	DocumentName string
+	// Parameters are additional document parameters.
+	Parameters map[string][]string
+	// Reason is recorded in the session history.
+	Reason string
+}
+
+// Shell is an interactive session attached to a remote pseudo-terminal.
+//
+// Callers connecting it to a local terminal should put that terminal into raw
+// mode, so that keys such as Ctrl-C are sent to the remote side.
+type Shell struct {
+	*Session
+	r payloadReader
+}
+
+// Shell starts an interactive session.
+func (c *Client) Shell(ctx context.Context, in *ShellInput) (*Shell, error) {
+	params, document := maps.Clone(in.Parameters), in.DocumentName
+	if in.Command != "" {
+		if document == "" {
+			document = documentInteractive
+		}
+		params = withParameter(params, "command", in.Command)
+	}
+	s, err := c.start(ctx, startInput(in.Target, document, in.Reason, params),
+		message.StandardStream, message.InteractiveCommands)
+	if err != nil {
+		return nil, err
+	}
+	sh := &Shell{Session: s, r: payloadReader{s: s}}
+	if in.Cols > 0 && in.Rows > 0 {
+		if err := sh.Resize(ctx, in.Cols, in.Rows); err != nil {
+			return nil, errors.Join(err, s.Close())
+		}
+	}
+	return sh, nil
+}
+
+// Read reads terminal output. It returns [io.EOF] once the session has ended.
+// It must not be called concurrently.
+func (s *Shell) Read(p []byte) (int, error) { return s.r.Read(p) }
+
+// Write sends terminal input.
+func (s *Shell) Write(p []byte) (int, error) { return s.ch.Write(p) }
+
+// Resize sets the size of the remote terminal.
+func (s *Shell) Resize(ctx context.Context, cols, rows int) error {
+	b, err := json.Marshal(message.SizeData{Cols: uint32(cols), Rows: uint32(rows)})
+	if err != nil {
+		return err
+	}
+	return s.Send(ctx, message.Size, b)
+}
+
+// payloadReader adapts Output and StdErr payloads to an io.Reader.
+type payloadReader struct {
+	s   *Session
+	buf []byte
+	// onFlag is called for Flag payloads, if set.
+	onFlag func(message.FlagValue)
+}
+
+func (r *payloadReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for len(r.buf) == 0 {
+		typ, data, err := r.s.Receive(context.Background())
+		if err != nil {
+			return 0, err
+		}
+		switch typ {
+		case message.Output, message.StdErr:
+			r.buf = data
+		case message.Flag:
+			var flag message.FlagValue
+			if r.onFlag != nil && flag.UnmarshalBinary(data) == nil {
+				r.onFlag(flag)
+			}
+		}
+	}
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
+	return n, nil
+}
+
+func startInput(target, document, reason string, params map[string][]string) *ssm.StartSessionInput {
+	in := &ssm.StartSessionInput{Target: aws.String(target), Parameters: params}
+	if document != "" {
+		in.DocumentName = aws.String(document)
+	}
+	if reason != "" {
+		in.Reason = aws.String(reason)
+	}
+	return in
+}
+
+// withParameter sets a parameter unless it is already present.
+func withParameter(params map[string][]string, name, value string) map[string][]string {
+	if params == nil {
+		params = make(map[string][]string)
+	}
+	if _, ok := params[name]; !ok {
+		params[name] = []string{value}
+	}
+	return params
+}

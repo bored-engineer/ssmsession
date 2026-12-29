@@ -1,0 +1,640 @@
+package ssmsession_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/smithy-go"
+	ssmsession "github.com/bored-engineer/go-ssm"
+	"github.com/bored-engineer/go-ssm/internal/fakessm"
+	"github.com/bored-engineer/go-ssm/message"
+)
+
+const target = "i-0123456789abcdef0"
+
+func newClient(t *testing.T, configure func(*fakessm.Server)) (*fakessm.Server, *ssmsession.Client, context.Context) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	srv := fakessm.New()
+	t.Cleanup(srv.Close)
+	srv.Handler = fakessm.Echo
+	if configure != nil {
+		configure(srv)
+	}
+	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("AKID", "SECRET", "SESSION")}
+	return srv, ssmsession.New(cfg, func(o *ssmsession.Options) {
+		o.SSM, o.KMS = srv, srv
+		o.ReconnectTimeout = 2 * time.Second
+	}), ctx
+}
+
+func port(props any) func(*fakessm.Server) {
+	return func(s *fakessm.Server) {
+		s.SessionType, s.Properties = message.Port, props
+	}
+}
+
+func checkEcho(t *testing.T, rw io.ReadWriter, size int) {
+	t.Helper()
+	want := make([]byte, size)
+	_, _ = rand.Read(want)
+	// EOT makes the fake shell exit.
+	want = bytes.ReplaceAll(want, []byte{4}, []byte{5})
+	errc := make(chan error, 1)
+	go func() {
+		_, err := rw.Write(want)
+		errc <- err
+	}()
+	got := make([]byte, size)
+	if _, err := io.ReadFull(rw, got); err != nil {
+		t.Fatalf("reading echo: %v", err)
+	}
+	if err := <-errc; err != nil {
+		t.Fatalf("writing: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("echo differs from input")
+	}
+}
+
+func parameter(srv *fakessm.Server, name string) string {
+	defer srv.Lock()()
+	if v := srv.Started[0].Parameters[name]; len(v) == 1 {
+		return v[0]
+	}
+	return ""
+}
+
+func document(srv *fakessm.Server) string {
+	defer srv.Lock()()
+	return aws.ToString(srv.Started[0].DocumentName)
+}
+
+func terminated(srv *fakessm.Server) int {
+	defer srv.Lock()()
+	return len(srv.Terminated)
+}
+
+func TestShell(t *testing.T) {
+	for name, configure := range map[string]func(*fakessm.Server){
+		"handshake":    nil,
+		"no handshake": func(s *fakessm.Server) { s.SkipHandshake = true },
+		"encrypted":    func(s *fakessm.Server) { s.KMSKeyID = "arn:aws:kms:us-east-1:1:key/k" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+				if configure != nil {
+					configure(s)
+				}
+				s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+					a.Send(message.Output, []byte("$ "))
+					if p := <-a.In; p.Type != message.Size || string(p.Data) != `{"cols":80,"rows":24}` {
+						return fmt.Sprintf("unexpected payload %+v", p)
+					}
+					return fakessm.Echo(ctx, a)
+				}
+			})
+			sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Cols: 80, Rows: 24, Reason: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sh.Close()
+			prompt := make([]byte, 2)
+			if _, err := io.ReadFull(sh, prompt); err != nil || string(prompt) != "$ " {
+				t.Fatalf("prompt = %q, %v (%s)", prompt, err, sh.CloseReason())
+			}
+			checkEcho(t, sh, 5000)
+			if got := sh.Handshake().Encrypted; got != (name == "encrypted") {
+				t.Errorf("Encrypted = %v", got)
+			}
+			if name != "no handshake" && sh.Handshake().CustomerMessage != "welcome" {
+				t.Errorf("CustomerMessage = %q", sh.Handshake().CustomerMessage)
+			}
+			// The remote side ends the session.
+			if _, err := sh.Write([]byte("bye\x04")); err != nil {
+				t.Fatal(err)
+			}
+			if rest, err := io.ReadAll(sh); err != nil || string(rest) != "bye" {
+				t.Errorf("rest = %q, %v", rest, err)
+			}
+			if err := sh.Close(); err != nil {
+				t.Error(err)
+			}
+			if n := terminated(srv); n != 0 {
+				t.Errorf("terminated %d times after a remote close", n)
+			}
+			if document(srv) != "" {
+				t.Errorf("document = %q", document(srv))
+			}
+			defer srv.Lock()()
+			if name == "encrypted" {
+				if ec := srv.Contexts[0]; ec["aws:ssm:SessionId"] != sh.ID() || ec["aws:ssm:TargetId"] != target {
+					t.Errorf("encryption context = %v", ec)
+				}
+			}
+			h := srv.Headers[0]
+			if auth := h.Get("Authorization"); !strings.Contains(auth, "/us-east-1/ssmmessages/aws4_request") || h.Get("X-Amz-Security-Token") != "SESSION" {
+				t.Errorf("request is not signed: %q", auth)
+			}
+		})
+	}
+}
+
+func TestShellCommandDocument(t *testing.T) {
+	srv, client, ctx := newClient(t, func(s *fakessm.Server) { s.SessionType = message.InteractiveCommands })
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Command: "top"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if document(srv) != "AWS-StartInteractiveCommand" || parameter(srv, "command") != "top" {
+		t.Errorf("started %q with command %q", document(srv), parameter(srv, "command"))
+	}
+	if terminated(srv) != 1 {
+		t.Error("session was not terminated")
+	}
+	if _, err := sh.Write([]byte("x")); err == nil {
+		t.Error("Write after Close succeeded")
+	}
+}
+
+func TestCloseReportsTerminateError(t *testing.T) {
+	denied := errors.New("denied")
+	_, client, ctx := newClient(t, func(s *fakessm.Server) { s.TerminateErr = denied })
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := sh.Close(); !errors.Is(err, denied) {
+			t.Errorf("Close = %v, want %v", err, denied)
+		}
+	}
+}
+
+func TestCloseAfterRemoteEnd(t *testing.T) {
+	// Returned by AWS if the session ends just before it is terminated.
+	ended := &smithy.GenericAPIError{Code: "ValidationException", Message: "Session is not in a valid state"}
+	_, client, ctx := newClient(t, func(s *fakessm.Server) { s.TerminateErr = ended })
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Close(); err != nil {
+		t.Errorf("Close = %v", err)
+	}
+}
+
+func TestReconnect(t *testing.T) {
+	srv, client, ctx := newClient(t, nil)
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Close()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(300 * time.Millisecond):
+				srv.Agent().Disconnect()
+			}
+		}
+	})
+	checkEcho(t, sh, 1_000_000)
+	close(stop)
+	wg.Wait()
+	defer srv.Lock()()
+	if srv.Resumed == 0 {
+		t.Error("the session was never resumed")
+	}
+}
+
+func TestResumeFailure(t *testing.T) {
+	for name, tc := range map[string]struct {
+		configure func(*fakessm.Server)
+		want      string
+	}{
+		"expired": {func(s *fakessm.Server) { s.ResumeExpired = true }, "expired"},
+		"error":   {func(s *fakessm.Server) { s.ResumeErr = errors.New("throttled") }, "throttled"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv, client, ctx := newClient(t, tc.configure)
+			sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sh.Close()
+			srv.Agent().Disconnect()
+			if _, err := sh.Read(make([]byte, 1)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Read = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestStartFailures(t *testing.T) {
+	for name, tc := range map[string]struct {
+		configure func(*fakessm.Server)
+		want      string
+	}{
+		"unsupported action": {func(s *fakessm.Server) { s.ExtraAction = "Dance" }, "unsupported action"},
+		"unknown type":       {func(s *fakessm.Server) { s.SessionType = "Bogus" }, "unknown session type"},
+		"wrong type":         {port(nil), `type "Port"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, client, ctx := newClient(t, tc.configure)
+			_, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Shell = %v, want %q", err, tc.want)
+			}
+			if terminated(srv) != 1 {
+				t.Errorf("terminated %d times, want 1", terminated(srv))
+			}
+		})
+	}
+}
+
+func TestStartContext(t *testing.T) {
+	// An agent that never sends output keeps a shell without handshake pending.
+	srv, client, _ := newClient(t, func(s *fakessm.Server) { s.SkipHandshake = true })
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Shell = %v", err)
+	}
+	if terminated(srv) != 1 {
+		t.Error("session was not terminated")
+	}
+}
+
+func command(exit string) func(*fakessm.Server) {
+	return func(s *fakessm.Server) {
+		s.SessionType = message.NonInteractiveCommands
+		s.Handler = func(_ context.Context, a *fakessm.Agent) string {
+			a.Send(message.Output, []byte("out"))
+			a.Send(message.StdErr, []byte("err"))
+			if exit != "" {
+				a.Send(message.ExitCode, []byte(exit))
+				return ""
+			}
+			return "killed"
+		}
+	}
+}
+
+func TestCommand(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		srv, client, ctx := newClient(t, command("EXIT_CODE: 0"))
+		out, err := client.Command(target, "uname").Output(ctx)
+		if err != nil || string(out) != "out" {
+			t.Errorf("Output = %q, %v", out, err)
+		}
+		if document(srv) != "AWS-StartNonInteractiveCommand" || parameter(srv, "command") != "uname" || parameter(srv, "separateOutputStream") != "true" {
+			t.Errorf("started %q with %v", document(srv), srv.Started[0].Parameters)
+		}
+	})
+	t.Run("encrypted failure", func(t *testing.T) {
+		_, client, ctx := newClient(t, func(s *fakessm.Server) {
+			command("EXIT_CODE: 3")(s)
+			s.KMSKeyID = "k"
+		})
+		_, err := client.Command(target, "false").Output(ctx)
+		var exit *ssmsession.ExitError
+		if !errors.As(err, &exit) || exit.Code != 3 || string(exit.Stderr) != "err" {
+			t.Errorf("Output = %#v", err)
+		}
+	})
+	t.Run("combined", func(t *testing.T) {
+		_, client, ctx := newClient(t, command("EXIT_CODE: 0"))
+		if out, err := client.Command(target, "x").CombinedOutput(ctx); err != nil || string(out) != "outerr" {
+			t.Errorf("CombinedOutput = %q, %v", out, err)
+		}
+	})
+	t.Run("no exit status", func(t *testing.T) {
+		_, client, ctx := newClient(t, command(""))
+		err := client.Command(target, "x").Run(ctx)
+		if !errors.Is(err, ssmsession.ErrNoExitStatus) || !strings.Contains(err.Error(), "killed") {
+			t.Errorf("Run = %v", err)
+		}
+	})
+	t.Run("merged", func(t *testing.T) {
+		srv, client, ctx := newClient(t, command(""))
+		cmd := client.Command(target, "x")
+		cmd.MergeOutput = true
+		if err := cmd.Run(ctx); err != nil {
+			t.Error(err)
+		}
+		if got := parameter(srv, "separateOutputStream"); got != "" {
+			t.Errorf("separateOutputStream = %q", got)
+		}
+	})
+	t.Run("malformed exit code", func(t *testing.T) {
+		_, client, ctx := newClient(t, command("0"))
+		if err := client.Command(target, "x").Run(ctx); err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Errorf("Run = %v", err)
+		}
+	})
+	t.Run("canceled", func(t *testing.T) {
+		srv, client, _ := newClient(t, func(s *fakessm.Server) { s.SessionType = message.NonInteractiveCommands })
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		if err := client.Command(target, "sleep").Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Run = %v", err)
+		}
+		if terminated(srv) != 1 {
+			t.Error("session was not terminated")
+		}
+	})
+}
+
+// echoServer is a TCP server that greets its clients.
+func echoServer(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func closedPort(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().String()
+}
+
+func TestDialSSH(t *testing.T) {
+	addr := echoServer(t)
+	srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(map[string]string{"portNumber": "22"})(s)
+		s.Handler = fakessm.Basic(addr, true)
+	})
+	conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkEcho(t, conn, 50_000)
+	if got := conn.RemoteAddr().String(); got != target+":22" {
+		t.Errorf("RemoteAddr = %q", got)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	var nerr net.Error
+	if _, err := conn.Read(make([]byte, 1)); !errors.As(err, &nerr) || !nerr.Timeout() {
+		t.Errorf("Read = %v, want a timeout", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Error(err)
+	}
+	if document(srv) != "AWS-StartSSHSession" || parameter(srv, "portNumber") != "22" {
+		t.Errorf("started %q with port %q", document(srv), parameter(srv, "portNumber"))
+	}
+}
+
+func TestDialSSHRefused(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(nil)(s)
+		s.Handler = fakessm.Basic(closedPort(t), true)
+	})
+	conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Read(make([]byte, 1)); err == nil || !strings.Contains(err.Error(), "Unable to connect to specified port") {
+		t.Errorf("Read = %v", err)
+	}
+}
+
+func TestForwardMux(t *testing.T) {
+	for _, key := range []string{"", "k"} {
+		t.Run("key="+key, func(t *testing.T) {
+			addr := echoServer(t)
+			srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+				port(fakessm.PortProperties)(s)
+				s.KMSKeyID = key
+				s.Handler = fakessm.Mux(addr)
+			})
+			f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Host: "db.internal", Port: 5432})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			var wg sync.WaitGroup
+			for range 5 {
+				wg.Go(func() {
+					conn, err := f.Dial(ctx)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.Close()
+					want := bytes.Repeat([]byte("0123456789abcdef"), 2000)
+					go conn.Write(want)
+					got := make([]byte, len(want))
+					if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(got, want) {
+						t.Errorf("echo failed: %v", err)
+					}
+				})
+			}
+			wg.Wait()
+			if document(srv) != "AWS-StartPortForwardingSessionToRemoteHost" || parameter(srv, "host") != "db.internal" || parameter(srv, "portNumber") != "5432" {
+				t.Errorf("started %q with %v", document(srv), srv.Started[0].Parameters)
+			}
+			if err := f.Close(); err != nil {
+				t.Error(err)
+			}
+			if _, err := f.Dial(ctx); err == nil {
+				t.Error("Dial after Close succeeded")
+			}
+		})
+	}
+}
+
+func TestForwardRefused(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.Handler = fakessm.Mux(closedPort(t))
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	conn, err := f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, ssmsession.ErrConnectionRefused) {
+		t.Errorf("Read = %v", err)
+	}
+}
+
+func TestForwardHTTP(t *testing.T) {
+	var hits atomic.Int64
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer web.Close()
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.Handler = fakessm.Mux(web.Listener.Addr().String())
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	hc := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return f.Dial(ctx) },
+	}}
+	defer hc.CloseIdleConnections()
+	for i := range 5 {
+		want := fmt.Sprint("request ", i)
+		resp, err := hc.Post("http://node/", "text/plain", strings.NewReader(want))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(got) != want {
+			t.Errorf("response = %q, %v", got, err)
+		}
+	}
+	if hits.Load() != 5 {
+		t.Errorf("server saw %d requests", hits.Load())
+	}
+}
+
+func TestForwardServe(t *testing.T) {
+	for _, network := range []string{"tcp", "unix"} {
+		for name, version := range map[string]string{"mux": "3.3.1611.0", "basic": "3.0.196.0"} {
+			t.Run(network+"/"+name, func(t *testing.T) {
+				addr := echoServer(t)
+				_, client, ctx := newClient(t, func(s *fakessm.Server) {
+					port(fakessm.PortProperties)(s)
+					s.AgentVersion = version
+					s.Handler = fakessm.Mux(addr)
+					if name == "basic" {
+						s.Handler = fakessm.Basic(addr, false)
+					}
+				})
+				f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				listen := "127.0.0.1:0"
+				if network == "unix" {
+					listen = filepath.Join(t.TempDir(), "s")
+				}
+				l, err := net.Listen(network, listen)
+				if err != nil {
+					t.Skipf("listening: %v", err)
+				}
+				serveCtx, stop := context.WithCancel(ctx)
+				defer stop()
+				errc := make(chan error, 1)
+				go func() { errc <- f.Serve(serveCtx, l) }()
+				for range 3 {
+					conn, err := net.Dial(network, l.Addr().String())
+					if err != nil {
+						t.Fatal(err)
+					}
+					checkEcho(t, conn, 20_000)
+					conn.Close()
+				}
+				stop()
+				if err := <-errc; !errors.Is(err, context.Canceled) {
+					t.Errorf("Serve = %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestForwardServeEndsWithSession(t *testing.T) {
+	addr := echoServer(t)
+	srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.Handler = fakessm.Mux(addr)
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- f.Serve(ctx, l) }()
+	conn, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	checkEcho(t, conn, 100)
+	id := f.ID()
+	if _, err := srv.TerminateSession(ctx, &ssm.TerminateSessionInput{SessionId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errc; !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("Serve = %v", err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Error("the connection is still open")
+	}
+}
+
+func TestForwardInvalid(t *testing.T) {
+	_, client, ctx := newClient(t, port(map[string]string{"portNumber": "22"}))
+	if _, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target}); err == nil {
+		t.Error("Forward accepted port 0")
+	}
+	if _, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 1}); err == nil || !strings.Contains(err.Error(), "does not support") {
+		t.Errorf("Forward = %v", err)
+	}
+}

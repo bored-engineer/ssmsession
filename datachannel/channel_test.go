@@ -1,0 +1,303 @@
+package datachannel_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/bored-engineer/go-ssm/datachannel"
+	"github.com/bored-engineer/go-ssm/internal/fakessm"
+	"github.com/bored-engineer/go-ssm/message"
+)
+
+func open(t *testing.T, configure func(*fakessm.Server), cfg datachannel.Config) (*fakessm.Server, *datachannel.Channel) {
+	t.Helper()
+	srv := fakessm.New()
+	t.Cleanup(srv.Close)
+	srv.Handler = fakessm.Echo
+	if configure != nil {
+		configure(srv)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := srv.StartSession(ctx, &ssm.StartSessionInput{Target: aws.String("i-1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url, token := *out.StreamUrl, *out.TokenValue
+	cfg.Connect = func(ctx context.Context, resume bool) (datachannel.Transport, error) {
+		if resume {
+			out, err := srv.ResumeSession(ctx, &ssm.ResumeSessionInput{SessionId: out.SessionId})
+			if err != nil {
+				return nil, err
+			}
+			url, token = *out.StreamUrl, *out.TokenValue
+		}
+		return datachannel.DialWebsocket(ctx, datachannel.WebsocketConfig{URL: url, Token: token, ClientID: "client"})
+	}
+	ch, err := datachannel.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ch.Close() })
+	return srv, ch
+}
+
+func echo(t *testing.T, ch *datachannel.Channel, size int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	want := bytes.Repeat([]byte("abcdefghijklmnopqrstuvwxyz\n"), size/27+1)[:size]
+	go ch.Write(want)
+	var got []byte
+	for len(got) < size {
+		_, b, err := ch.Receive(ctx)
+		if err != nil {
+			t.Fatalf("after %d of %d bytes: %v", len(got), size, err)
+		}
+		got = append(got, b...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("data was corrupted")
+	}
+	if err := ch.Flush(ctx); err != nil {
+		t.Errorf("Flush = %v", err)
+	}
+}
+
+// faults drops, duplicates and delays frames.
+func faults(seed uint64) func([]byte) [][]byte {
+	var (
+		mu   sync.Mutex
+		rng  = rand.New(rand.NewPCG(seed, 0))
+		held []byte
+	)
+	return func(b []byte) [][]byte {
+		mu.Lock()
+		defer mu.Unlock()
+		out := [][]byte{b}
+		switch n := rng.IntN(100); {
+		case n < 5:
+			out = nil
+		case n < 10:
+			out = [][]byte{b, b}
+		case n < 20 && held == nil:
+			held, out = b, nil
+		}
+		if held != nil && len(out) > 0 && rng.IntN(3) == 0 {
+			out, held = append(out, held), nil
+		}
+		return out
+	}
+}
+
+func TestUnreliableTransport(t *testing.T) {
+	for seed := range uint64(4) {
+		t.Run("", func(t *testing.T) {
+			t.Parallel()
+			_, ch := open(t, func(s *fakessm.Server) {
+				s.ToClient, s.ToAgent = faults(seed), faults(seed+100)
+			}, datachannel.Config{SendInterval: -1})
+			echo(t, ch, 60_000)
+		})
+	}
+}
+
+func TestResendsUntilAccepted(t *testing.T) {
+	t.Parallel()
+	srv, ch := open(t, nil, datachannel.Config{})
+	srv.Agent().SetRefuse(true)
+	time.AfterFunc(400*time.Millisecond, func() { srv.Agent().SetRefuse(false) })
+	echo(t, ch, 3000)
+}
+
+func TestResendTimeout(t *testing.T) {
+	t.Parallel()
+	srv, ch := open(t, nil, datachannel.Config{ResendTimeout: 300 * time.Millisecond})
+	srv.Agent().SetRefuse(true)
+	if _, err := ch.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ch.Receive(t.Context()); !errors.Is(err, datachannel.ErrUnacknowledged) {
+		t.Errorf("Receive = %v", err)
+	}
+}
+
+func TestFlushWaitsForAck(t *testing.T) {
+	t.Parallel()
+	srv, ch := open(t, nil, datachannel.Config{SendInterval: -1})
+	srv.Agent().SetRefuse(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if err := ch.Send(ctx, message.Output, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.Flush(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Flush = %v", err)
+	}
+}
+
+func TestSlowConsumer(t *testing.T) {
+	t.Parallel()
+	const n = 5000 // several times the receive window
+	_, ch := open(t, func(s *fakessm.Server) {
+		s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+			for range n {
+				a.Send(message.Output, []byte("0123456789"))
+			}
+			return "done"
+		}
+	}, datachannel.Config{PingInterval: 50 * time.Millisecond})
+	time.Sleep(500 * time.Millisecond)
+	total := 0
+	for {
+		_, b, err := ch.Receive(t.Context())
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		total += len(b)
+	}
+	if total != n*10 || ch.CloseReason() != "done" {
+		t.Errorf("received %d bytes, reason %q", total, ch.CloseReason())
+	}
+}
+
+// silentTransport accepts writes but never delivers anything.
+type silentTransport struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (t *silentTransport) Read(ctx context.Context) ([]byte, error) {
+	select {
+	case <-t.closed:
+		return nil, io.ErrClosedPipe
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (t *silentTransport) Write(context.Context, []byte) error { return nil }
+func (t *silentTransport) Ping(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (t *silentTransport) Close() error {
+	t.once.Do(func() { close(t.closed) })
+	return nil
+}
+
+func TestPingDetectsDeadConnection(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := datachannel.Open(ctx, datachannel.Config{
+		PingInterval: 20 * time.Millisecond,
+		Connect: func(_ context.Context, resume bool) (datachannel.Transport, error) {
+			if resume {
+				cancel() // reconnected, as desired
+			}
+			return &silentTransport{closed: make(chan struct{})}, nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Open = %v", err)
+	}
+}
+
+func TestIgnoresGarbage(t *testing.T) {
+	t.Parallel()
+	srv, ch := open(t, nil, datachannel.Config{})
+	a := srv.Agent()
+	a.SendFrame([]byte("garbage"))
+	for _, m := range []message.Message{
+		{Type: "surprise"},
+		{Type: message.StartPublication},
+		{Type: message.PausePublication},
+		{Type: message.Acknowledge, Payload: []byte("{")},
+		{Type: message.Acknowledge, Payload: []byte(`{"AcknowledgedMessageSequenceNumber":999}`)},
+		{Type: message.OutputStreamData, SequenceNumber: 1 << 40, Payload: []byte("future")},
+		{Type: message.OutputStreamData, SequenceNumber: -1, Payload: []byte("past")},
+	} {
+		b, err := m.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.SendFrame(b)
+	}
+	// The handshake can't be repeated.
+	a.Send(message.HandshakeRequest, []byte(`{"AgentVersion":"evil"}`))
+	a.Send(message.HandshakeComplete, []byte(`{}`))
+	a.Send(message.EncChallengeRequest, []byte(`{}`))
+	echo(t, ch, 100)
+	if v := ch.Handshake().AgentVersion; v == "evil" {
+		t.Error("the handshake was renegotiated")
+	}
+}
+
+func TestReceiveContextAndClose(t *testing.T) {
+	t.Parallel()
+	_, ch := open(t, nil, datachannel.Config{})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, _, err := ch.Receive(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Receive = %v", err)
+	}
+	if ch.Err() != nil {
+		t.Errorf("Err = %v", ch.Err())
+	}
+	errc := make(chan error, 1)
+	go func() { _, _, err := ch.Receive(context.Background()); errc <- err }()
+	ch.Close()
+	if err := <-errc; !errors.Is(err, datachannel.ErrClosed) {
+		t.Errorf("Receive = %v", err)
+	}
+	if _, err := ch.Write([]byte("x")); !errors.Is(err, datachannel.ErrClosed) {
+		t.Errorf("Write = %v", err)
+	}
+}
+
+func TestOpenGivesUp(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	connect := func(err error) func(context.Context, bool) (datachannel.Transport, error) {
+		calls = 0
+		return func(_ context.Context, resume bool) (datachannel.Transport, error) {
+			if resume {
+				t.Error("resume = true although never connected")
+			}
+			calls++
+			return nil, err
+		}
+	}
+	boom := errors.New("boom")
+	_, err := datachannel.Open(t.Context(), datachannel.Config{Connect: connect(datachannel.Permanent(boom))})
+	if !errors.Is(err, boom) || calls != 1 {
+		t.Errorf("Open = %v after %d calls", err, calls)
+	}
+	_, err = datachannel.Open(t.Context(), datachannel.Config{Connect: connect(boom), ReconnectTimeout: 300 * time.Millisecond})
+	if !errors.Is(err, boom) || calls < 2 {
+		t.Errorf("Open = %v after %d calls", err, calls)
+	}
+	if _, err := datachannel.Open(t.Context(), datachannel.Config{}); err == nil {
+		t.Error("Open without Connect succeeded")
+	}
+}
+
+func TestDialWebsocketRequiresTLS(t *testing.T) {
+	for _, url := range []string{"ws://ssmmessages.us-east-1.amazonaws.com/", "http://localhost/", "://"} {
+		_, err := datachannel.DialWebsocket(t.Context(), datachannel.WebsocketConfig{URL: url, Token: "secret"})
+		if err == nil || !strings.Contains(err.Error(), "stream URL") {
+			t.Errorf("DialWebsocket(%q) = %v", url, err)
+		}
+	}
+}
