@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -336,5 +337,50 @@ func TestForwardConcurrentReadDeadline(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("reader stayed blocked")
 		}
+	}
+}
+
+// busyListener fails several times before it accepts connections.
+type busyListener struct {
+	net.Listener
+	failures atomic.Int64
+}
+
+func (l *busyListener) Accept() (net.Conn, error) {
+	if l.failures.Add(1) <= 3 {
+		return nil, &net.OpError{Op: "accept", Err: syscall.EMFILE}
+	}
+	return l.Listener.Accept()
+}
+
+func TestServeRetriesTemporaryErrors(t *testing.T) {
+	addr := echoServer(t)
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.Handler = fakessm.Mux(addr)
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- f.Serve(ctx, &busyListener{Listener: l}) }()
+	conn, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	checkEcho(t, conn, 100)
+	cancel()
+	if err := <-finished; !errors.Is(err, context.Canceled) {
+		t.Errorf("Serve = %v", err)
 	}
 }

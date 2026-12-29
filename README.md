@@ -92,6 +92,8 @@ Windows and macOS nodes outside of EC2.
 
 - Non-interactive commands have no stdin, and the agent treats their output as UTF-8: encode binary data.
 - Port forwarding has no half-close. The agent closes the destination once the client stops sending.
+- Forwarded connections share the flow control of their session. If one is not read from, the others stall once about
+  4 MB of its data are waiting.
 - The agent does not say which connection it failed to establish, so `ErrConnectionRefused` may be attributed to
   another connection opened at the same time.
 - Agents up to 3.0.196.0 support one forwarded connection at a time. After an initial session to check the

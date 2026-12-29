@@ -175,7 +175,7 @@ func (f *Forwarder) Dial(ctx context.Context) (net.Conn, error) {
 // Serve accepts connections from l and forwards each to the destination. It
 // always closes l, and returns once ctx is done or the session has ended and
 // all forwarded connections are closed. l may be of any type, such as TCP or
-// Unix.
+// Unix. Temporary errors of l, such as too many open files, are retried.
 func (f *Forwarder) Serve(ctx context.Context, l net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -188,8 +188,20 @@ func (f *Forwarder) Serve(ctx context.Context, l net.Listener) error {
 		}
 		_ = l.Close()
 	})
+	var delay time.Duration
 	for {
 		local, err := l.Accept()
+		if temporary := (interface{ Temporary() bool })(nil); errors.As(err, &temporary) && temporary.Temporary() {
+			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			f.client.opts.Logger.Warn("accepting connection", "session_id", f.id, "error", err, "retry_in", delay)
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+			case <-f.Done():
+			}
+			continue // Accept fails once l is closed
+		}
+		delay = 0
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
