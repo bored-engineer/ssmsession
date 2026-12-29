@@ -71,15 +71,19 @@ The user agent of all requests includes `ssmsession/<version>`, for example to f
 
 | Feature | Minimum agent version |
 | --- | --- |
-| Shell | 2.3.68.0 (oldest tested: 2.3.662.0) |
-| KMS encryption | 2.3.539.0 (oldest tested: 3.3.5828.0) |
-| Interactive commands | 2.3.668.0 (oldest tested: 2.3.672.0) |
+| Shell | 2.3.68.0 |
+| KMS encryption | 2.3.539.0 |
+| Interactive commands | 2.3.672.0 |
 | SSH | 2.3.672.0 |
 | Port forwarding, one connection at a time | 2.3.714.0 |
 | Port forwarding, many connections | 3.0.222.0 |
 | Port forwarding to a remote host | 3.1.1374.0 |
 | Non-interactive commands with `MergeOutput` | 3.0.1124.0 |
 | Non-interactive commands | 3.1.1511.0 |
+
+Each minimum was tested, and the version before it does not work. The exception is 3.1.1260.0, which was not tested with
+remote hosts. The release notes of the agent list 2.3.668.0 for interactive commands and 3.1.1188.0 for remote hosts, but
+AWS rejects these versions.
 
 Tested on Amazon Linux 2 and 2023, Windows Server 2022, an on-premises Linux node and ECS on Fargate, but not on macOS.
 
