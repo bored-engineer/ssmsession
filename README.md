@@ -1,13 +1,18 @@
 # go-ssm [![Go Reference](https://pkg.go.dev/badge/github.com/bored-engineer/go-ssm.svg)](https://pkg.go.dev/github.com/bored-engineer/go-ssm)
 
-A Go client for [AWS Systems Manager Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html).
-It speaks the data channel protocol natively: the `session-manager-plugin` binary is not needed, and nothing in the
-library prints, handles signals or exits the process.
+A Go client for [AWS Systems Manager Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html):
+open shells, run commands, forward ports and connect to SSH servers, without the `session-manager-plugin` binary.
 
-> **Status:** early, the API may change. Tested against an in-process imitation of the service and agent, and against
-> Amazon Linux 2023 and Windows Server 2022 instances with agent 3.3.5828.0, with and without KMS encryption, and
-> against agents from 2.3.662.0 to 3.1.1575.0 on Amazon Linux 2. Also tested against a hybrid-activated Linux node and
-> an ECS task on Fargate, but not against macOS.
+> [!NOTE]
+> AWS does not document the protocol that sessions use after they are started. This library follows AWS's open source
+> [plugin](https://github.com/aws/session-manager-plugin) and [agent](https://github.com/aws/amazon-ssm-agent).
+> The protocol could change without notice, although that is unlikely as it would also break existing versions of these.
+
+## Usage
+
+```bash
+go get github.com/bored-engineer/go-ssm
+```
 
 ```go
 import ssmsession "github.com/bored-engineer/go-ssm"
@@ -42,45 +47,41 @@ sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: "i-0123456789abcdef0
 
 The runtime ID of a container is returned by `ecs:DescribeTasks`.
 
-## Capabilities
+## Features
 
-| Session Manager feature | Supported |
-| --- | --- |
-| Shell (`Standard_Stream`), including agents that skip the handshake | yes |
-| Interactive commands (`AWS-StartInteractiveCommand`) | yes |
-| Non-interactive commands, with separate stderr and exit status | yes |
-| Port forwarding to the node or a remote host, multiplexed | yes |
-| Port forwarding with agents up to 3.0.196.0 (one connection at a time) | yes |
-| Local Unix sockets | yes, `Serve` accepts any `net.Listener` |
-| SSH (`AWS-StartSSHSession`), including to Windows | yes |
-| Custom session documents and parameters | yes, on every input |
-| KMS encryption | yes |
-| Resuming after connection loss (`ResumeSession`) | yes |
-| SigV4 signed `OpenDataChannel` | yes |
-| Signals for non-interactive commands | no, cancelling the context ends the command |
-| Resolving targets from tags, names or IP addresses | no |
-| Drop-in replacement of the plugin for the AWS CLI | no |
+- Shells and interactive commands, with terminal resizing
+- Non-interactive commands, with separate stderr and exit status
+- Port forwarding to the node or a remote host, with many connections over one session
+- SSH, including to Windows
+- KMS encryption
+- Resuming sessions after the connection is lost
+- Custom session documents and parameters
+
+Not supported are signals for non-interactive commands (cancelling the context ends the command), finding targets by
+tag, name or IP address, and replacing the plugin of the AWS CLI.
+
+## IAM permissions
+
+`ssm:StartSession`, `ssm:ResumeSession` and `ssm:TerminateSession`, plus `kms:GenerateDataKey` if sessions are
+encrypted. Policies may also require `ssmmessages:OpenDataChannel`.
 
 ## Agent versions
 
-| Feature | Minimum agent version | Enforced by |
-| --- | --- | --- |
-| Shell | 2.3.68.0 (oldest tested: 2.3.662.0) | |
-| KMS encryption | 2.3.539.0 (oldest tested: 3.3.5828.0) | |
-| Interactive commands | 2.3.668.0 (oldest tested: 2.3.672.0) | AWS |
-| SSH | 2.3.672.0 | AWS |
-| Port forwarding, one connection at a time | 2.3.714.0 | this library, AWS accepts 2.3.672.0 |
-| Port forwarding, multiplexed | 3.0.222.0 | selected automatically |
-| Port forwarding to a remote host | 3.1.1374.0 | AWS |
-| Non-interactive commands with `MergeOutput` | 3.0.1124.0 | AWS |
-| Non-interactive commands with separate stderr and exit status | 3.1.1511.0 | AWS |
+| Feature | Minimum agent version |
+| --- | --- |
+| Shell | 2.3.68.0 (oldest tested: 2.3.662.0) |
+| KMS encryption | 2.3.539.0 (oldest tested: 3.3.5828.0) |
+| Interactive commands | 2.3.668.0 (oldest tested: 2.3.672.0) |
+| SSH | 2.3.672.0 |
+| Port forwarding, one connection at a time | 2.3.714.0 |
+| Port forwarding, many connections | 3.0.222.0 |
+| Port forwarding to a remote host | 3.1.1374.0 |
+| Non-interactive commands with `MergeOutput` | 3.0.1124.0 |
+| Non-interactive commands | 3.1.1511.0 |
 
-Versions are from the agent's [release notes](https://github.com/aws/amazon-ssm-agent/blob/mainline/RELEASENOTES.md)
-and were tested on both sides of each limit, except where an oldest tested version is given. The release notes list
-remote hosts for 3.1.1188.0 already, but AWS rejects it. For limits enforced by AWS, starting a session fails with
-a `BadRequest` error that names the missing feature.
+Tested on Amazon Linux 2 and 2023, Windows Server 2022, an on-premises Linux node and ECS on Fargate, but not on macOS.
 
-## Limitations of the protocol
+## Limitations
 
 - Non-interactive commands have no stdin, and the agent treats their output as UTF-8: encode binary data.
 - Port forwarding has no half-close. The agent closes the destination once the client stops sending.
@@ -94,19 +95,6 @@ a `BadRequest` error that names the missing feature.
 - If a session ends while the client is disconnected, the remaining output and exit status are lost. This is reported
   as `ErrEnded`.
 - Data is paced to about 1 MB/s per direction, like the official plugin does.
-
-## Differences from the official plugin
-
-- Local listeners belong to the caller. The node can't influence what is listened on, and a session of an unexpected
-  type is rejected.
-- Senders block when too many messages are unacknowledged, where the plugin drops the oldest one.
-- Duplicates are acknowledged again, and everything outstanding is resent after a reconnect.
-- Tokens are only sent over TLS, or to loopback addresses.
-
-## IAM permissions
-
-`ssm:StartSession`, `ssm:ResumeSession` and `ssm:TerminateSession`, plus `kms:GenerateDataKey` if sessions are
-encrypted. Policies may also require `ssmmessages:OpenDataChannel`.
 
 ## Testing
 
