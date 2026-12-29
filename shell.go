@@ -8,7 +8,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
-	"github.com/bored-engineer/go-ssm/message"
+	"github.com/bored-engineer/go-ssm/internal/message"
 )
 
 // AWS-managed session documents used by this package.
@@ -44,7 +44,7 @@ type ShellInput struct {
 // Callers connecting it to a local terminal should put that terminal into raw
 // mode, so that keys such as Ctrl-C are sent to the remote side.
 type Shell struct {
-	*Session
+	*session
 	r payloadReader
 }
 
@@ -62,7 +62,7 @@ func (c *Client) Shell(ctx context.Context, in *ShellInput) (*Shell, error) {
 	if err != nil {
 		return nil, err
 	}
-	sh := &Shell{Session: s, r: payloadReader{s: s}}
+	sh := &Shell{session: s, r: payloadReader{s: s}}
 	if in.Cols > 0 && in.Rows > 0 {
 		if err := sh.Resize(ctx, in.Cols, in.Rows); err != nil {
 			return nil, errors.Join(err, s.Close())
@@ -73,10 +73,16 @@ func (c *Client) Shell(ctx context.Context, in *ShellInput) (*Shell, error) {
 
 // Read reads terminal output. It returns [io.EOF] once the session has ended.
 // It must not be called concurrently.
-func (s *Shell) Read(p []byte) (int, error) { return s.r.Read(p) }
+func (s *Shell) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	return n, s.closeError(err)
+}
 
 // Write sends terminal input.
-func (s *Shell) Write(p []byte) (int, error) { return s.ch.Write(p) }
+func (s *Shell) Write(p []byte) (int, error) {
+	n, err := s.ch.Write(p)
+	return n, s.closeError(err)
+}
 
 // Resize sets the size of the remote terminal.
 func (s *Shell) Resize(ctx context.Context, cols, rows int) error {
@@ -84,12 +90,12 @@ func (s *Shell) Resize(ctx context.Context, cols, rows int) error {
 	if err != nil {
 		return err
 	}
-	return s.Send(ctx, message.Size, b)
+	return s.ch.Send(ctx, message.Size, b)
 }
 
 // payloadReader adapts Output and StdErr payloads to an io.Reader.
 type payloadReader struct {
-	s   *Session
+	s   *session
 	buf []byte
 	// onFlag is called for Flag payloads, if set.
 	onFlag func(message.FlagValue)
@@ -100,7 +106,7 @@ func (r *payloadReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	for len(r.buf) == 0 {
-		typ, data, err := r.s.Receive(context.Background())
+		typ, data, err := r.s.ch.Receive(context.Background())
 		if err != nil {
 			return 0, err
 		}

@@ -55,7 +55,7 @@ jobs:
           go mod tidy -diff
           cd examples && go mod tidy -diff
       - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
-      - run: go test -run '^$' -fuzz FuzzUnmarshal -fuzztime 30s ./message
+      - run: go test -run '^$' -fuzz FuzzUnmarshal -fuzztime 30s ./internal/message
       # The live tests are skipped, as they need AWS access.
       - name: Check examples
         working-directory: examples

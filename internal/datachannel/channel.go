@@ -12,11 +12,12 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/bored-engineer/go-ssm/message"
+	"github.com/bored-engineer/go-ssm/internal/message"
 	"github.com/google/uuid"
 )
 
@@ -47,15 +48,11 @@ const (
 var verifyAfter = []time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
 
 var (
-	// ErrClosed is returned after [Channel.Close].
-	ErrClosed = errors.New("datachannel: closed")
+	// ErrClosed is returned after [Channel.Close]. It matches [net.ErrClosed].
+	ErrClosed = fmt.Errorf("datachannel: %w", net.ErrClosed)
 	// ErrUnacknowledged is returned when the agent stops acknowledging
 	// messages for longer than [Config.ResendTimeout].
 	ErrUnacknowledged = errors.New("datachannel: timed out waiting for acknowledgement")
-	// ErrEnded is returned if the remote side ended the session while the
-	// client was disconnected. Output may have been lost. [Config.Connect] and
-	// [Config.Verify] should return it as a [Permanent] error.
-	ErrEnded = errors.New("datachannel: the session ended while disconnected")
 )
 
 type permanentError struct{ error }

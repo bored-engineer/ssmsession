@@ -16,8 +16,8 @@ var (
 
 // agentNewerThan reports whether the agent is newer than v. It is false for
 // versions that can't be parsed.
-func (s *Session) agentNewerThan(v []int) bool {
-	return newerThan(s.Handshake().AgentVersion, v)
+func (s *session) agentNewerThan(v []int) bool {
+	return newerThan(s.ch.Handshake().AgentVersion, v)
 }
 
 func newerThan(version string, v []int) bool {

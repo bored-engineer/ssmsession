@@ -4,6 +4,10 @@
 //
 // Nothing in this package writes to the terminal, handles signals or exits the
 // process: sessions are exposed as [io.ReadWriteCloser] and [net.Conn] values.
+//
+// The context passed to a method that starts a session only governs starting it.
+// Sessions must be closed, for which [context.AfterFunc] can be used if they
+// should end with a context. The exception is [Cmd.Run], which does so itself.
 package ssmsession
 
 import (
@@ -18,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -26,13 +31,17 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
-	"github.com/bored-engineer/go-ssm/datachannel"
-	"github.com/bored-engineer/go-ssm/message"
+	"github.com/bored-engineer/go-ssm/internal/datachannel"
+	"github.com/bored-engineer/go-ssm/internal/message"
 	"github.com/google/uuid"
 )
 
 // closeTimeout bounds the graceful part of closing a session.
 const closeTimeout = 5 * time.Second
+
+// ErrEnded is returned if the remote side ended the session while the client was
+// disconnected. Output may have been lost.
+var ErrEnded = errors.New("ssmsession: the session ended while disconnected")
 
 // SSMAPI is the subset of [*ssm.Client] used by [Client].
 type SSMAPI interface {
@@ -52,18 +61,10 @@ type Options struct {
 	// only used by sessions that have KMS encryption enabled.
 	SSM SSMAPI
 	KMS KMSAPI
-	// Region and Credentials sign the websocket request and default to the
-	// values of the [aws.Config]. The request is not signed if Credentials is
-	// nil or the stream URL is presigned.
-	Region      string
-	Credentials aws.CredentialsProvider
 	// HTTPClient is used to open websockets.
 	HTTPClient *http.Client
 	// Logger receives diagnostics. It defaults to discarding them.
 	Logger *slog.Logger
-	// ClientVersion is reported to the agent, which enables features based on
-	// it. It defaults to [datachannel.DefaultClientVersion].
-	ClientVersion string
 	// ReconnectTimeout bounds the time spent resuming a session after its
 	// connection is lost. It defaults to 1 minute.
 	ReconnectTimeout time.Duration
@@ -72,12 +73,15 @@ type Options struct {
 // Client starts sessions. It is safe for concurrent use.
 type Client struct {
 	opts   Options
+	region string
+	creds  aws.CredentialsProvider
 	signer *v4.Signer
 }
 
-// New returns a Client.
+// New returns a Client. The region and credentials of cfg are also used to sign
+// the websocket requests, which are not signed if there are no credentials.
 func New(cfg aws.Config, optFns ...func(*Options)) *Client {
-	opts := Options{Region: cfg.Region, Credentials: cfg.Credentials}
+	var opts Options
 	for _, fn := range optFns {
 		fn(&opts)
 	}
@@ -90,29 +94,41 @@ func New(cfg aws.Config, optFns ...func(*Options)) *Client {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Client{opts: opts, signer: v4.NewSigner()}
+	return &Client{opts: opts, region: cfg.Region, creds: cfg.Credentials, signer: v4.NewSigner()}
 }
 
-// Session is an established session of any type. Most callers want the higher
-// level [Client.Shell], [Client.Command], [Client.Forward] or [Client.DialSSH].
-type Session struct {
+// Handshake is the information received from the agent when a session starts.
+type Handshake struct {
+	// AgentVersion is empty for most shells, for which the agent skips the
+	// handshake.
+	AgentVersion string
+	// CustomerMessage is an informational message for the user.
+	CustomerMessage string
+	// Encrypted reports whether the session is encrypted with a KMS key in
+	// addition to TLS.
+	Encrypted bool
+}
+
+// session is embedded by the exported types. Its exported methods are part of
+// their API, so it must not export access to the payloads they consume.
+type session struct {
 	client *Client
 	id     string
 	ch     *datachannel.Channel
 
+	closing   atomic.Bool // Close was called before the session ended
 	closeOnce sync.Once
 	closeErr  error
 }
 
-// Start starts a session with an arbitrary session document and waits for the
-// agent to accept it. ctx only governs Start itself: the session must be
-// released with [Session.Close].
-func (c *Client) Start(ctx context.Context, in *ssm.StartSessionInput) (*Session, error) {
+// startAny starts a session and waits for the agent to accept it. ctx only
+// governs startAny itself.
+func (c *Client) startAny(ctx context.Context, in *ssm.StartSessionInput) (*session, error) {
 	out, err := c.opts.SSM.StartSession(ctx, in)
 	if err != nil {
 		return nil, fmt.Errorf("ssmsession: starting session: %w", err)
 	}
-	s := &Session{client: c, id: aws.ToString(out.SessionId)}
+	s := &session{client: c, id: aws.ToString(out.SessionId)}
 	conn := &connector{
 		client:   c,
 		id:       s.id,
@@ -124,7 +140,6 @@ func (c *Client) Start(ctx context.Context, in *ssm.StartSessionInput) (*Session
 		Connect:          conn.connect,
 		Verify:           conn.verify,
 		DataKey:          c.dataKey(s.id, aws.ToString(in.Target)),
-		ClientVersion:    c.opts.ClientVersion,
 		Logger:           c.opts.Logger.With("session_id", s.id),
 		ReconnectTimeout: c.opts.ReconnectTimeout,
 	})
@@ -135,12 +150,12 @@ func (c *Client) Start(ctx context.Context, in *ssm.StartSessionInput) (*Session
 }
 
 // start starts a session and verifies the session type reported by the agent.
-func (c *Client) start(ctx context.Context, in *ssm.StartSessionInput, want ...message.SessionType) (*Session, error) {
-	s, err := c.Start(ctx, in)
+func (c *Client) start(ctx context.Context, in *ssm.StartSessionInput, want ...message.SessionType) (*session, error) {
+	s, err := c.startAny(ctx, in)
 	if err != nil {
 		return nil, err
 	}
-	got := s.Handshake().SessionType
+	got := s.ch.Handshake().SessionType
 	for _, typ := range want {
 		if got == typ {
 			return s, nil
@@ -153,42 +168,46 @@ func (c *Client) start(ctx context.Context, in *ssm.StartSessionInput, want ...m
 }
 
 // ID returns the session ID.
-func (s *Session) ID() string { return s.id }
+func (s *session) ID() string { return s.id }
 
-// Handshake returns the information negotiated with the agent.
-func (s *Session) Handshake() datachannel.Handshake { return s.ch.Handshake() }
-
-// Send sends a payload to the agent. See [datachannel.Channel.Send].
-func (s *Session) Send(ctx context.Context, typ message.PayloadType, data []byte) error {
-	return s.ch.Send(ctx, typ, data)
-}
-
-// Receive returns the next payload from the agent, or [io.EOF] once the
-// session has ended. See [datachannel.Channel.Receive].
-func (s *Session) Receive(ctx context.Context) (message.PayloadType, []byte, error) {
-	return s.ch.Receive(ctx)
+// Handshake returns the information received from the agent.
+func (s *session) Handshake() Handshake {
+	h := s.ch.Handshake()
+	return Handshake{AgentVersion: h.AgentVersion, CustomerMessage: h.CustomerMessage, Encrypted: h.Encrypted}
 }
 
 // Done is closed when the session has ended or its connection is lost for
 // good.
-func (s *Session) Done() <-chan struct{} { return s.ch.Done() }
+func (s *session) Done() <-chan struct{} { return s.ch.Done() }
 
-// Err returns why the session ended. See [datachannel.Channel.Err].
-func (s *Session) Err() error { return s.ch.Err() }
+// Err returns nil until Done is closed. It then returns [io.EOF] if the session
+// was ended by the remote side, an error matching [net.ErrClosed] after Close,
+// or the error that broke the session, such as [ErrEnded].
+func (s *session) Err() error { return s.closeError(s.ch.Err()) }
+
+// closeError corrects errors of the channel after Close, which makes the agent
+// end the session.
+func (s *session) closeError(err error) error {
+	if err == io.EOF && s.closing.Load() {
+		return datachannel.ErrClosed
+	}
+	return err
+}
 
 // CloseReason returns the message sent by the remote side when it ended the
 // session, if any. Agents report failures such as an unreachable port here.
-func (s *Session) CloseReason() string { return s.ch.CloseReason() }
+func (s *session) CloseReason() string { return s.ch.CloseReason() }
 
 // Close delivers pending data, terminates the session and releases its
 // resources. It returns an error if the session could not be terminated, for
 // example because ssm:TerminateSession is denied.
-func (s *Session) Close() error {
+func (s *session) Close() error {
 	s.closeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
 		if s.ch.Err() == nil {
-			if s.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
+			s.closing.Store(true)
+			if s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
 				_ = s.ch.SendFlag(ctx, message.TerminateSession)
 			}
 			flushCtx, cancel := context.WithTimeout(ctx, closeTimeout/2)
@@ -204,7 +223,7 @@ func (s *Session) Close() error {
 	return s.closeErr
 }
 
-func (s *Session) terminate(ctx context.Context) error {
+func (s *session) terminate(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 	defer cancel()
 	_, err := s.client.opts.SSM.TerminateSession(ctx, &ssm.TerminateSessionInput{SessionId: &s.id})
@@ -226,7 +245,7 @@ func alreadyEnded(err error) bool {
 }
 
 // closedError describes an unexpected end of the session.
-func (s *Session) closedError() error {
+func (s *session) closedError() error {
 	err := s.Err()
 	if err == nil || err == io.EOF {
 		err = io.ErrUnexpectedEOF
@@ -277,13 +296,12 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 		c.url = cmp.Or(aws.ToString(out.StreamUrl), c.url)
 	}
 	cfg := datachannel.WebsocketConfig{
-		URL:           c.url,
-		Token:         c.token,
-		ClientID:      c.clientID,
-		ClientVersion: c.client.opts.ClientVersion,
-		HTTPClient:    c.client.opts.HTTPClient,
+		URL:        c.url,
+		Token:      c.token,
+		ClientID:   c.clientID,
+		HTTPClient: c.client.opts.HTTPClient,
 	}
-	if c.client.opts.Credentials != nil {
+	if c.client.creds != nil {
 		cfg.Sign = c.client.sign
 	}
 	return datachannel.DialWebsocket(ctx, cfg)
@@ -292,7 +310,7 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 func (c *connector) resume(ctx context.Context) (*ssm.ResumeSessionOutput, error) {
 	out, err := c.client.opts.SSM.ResumeSession(ctx, &ssm.ResumeSessionInput{SessionId: &c.id})
 	if err != nil && alreadyEnded(err) {
-		return nil, datachannel.Permanent(datachannel.ErrEnded)
+		return nil, datachannel.Permanent(ErrEnded)
 	} else if err != nil {
 		return nil, fmt.Errorf("resuming session: %w", err)
 	}
@@ -315,9 +333,9 @@ func (c *Client) sign(ctx context.Context, req *http.Request) error {
 	if req.URL.Query().Has("X-Amz-Signature") {
 		return nil
 	}
-	creds, err := c.opts.Credentials.Retrieve(ctx)
+	creds, err := c.creds.Retrieve(ctx)
 	if err != nil {
 		return err
 	}
-	return c.signer.SignHTTP(ctx, creds, req, emptyPayloadHash, "ssmmessages", c.opts.Region, time.Now())
+	return c.signer.SignHTTP(ctx, creds, req, emptyPayloadHash, "ssmmessages", c.region, time.Now())
 }

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bored-engineer/go-ssm/message"
+	"github.com/bored-engineer/go-ssm/internal/message"
 	"github.com/google/uuid"
 )
 

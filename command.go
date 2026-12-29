@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bored-engineer/go-ssm/message"
+	"github.com/bored-engineer/go-ssm/internal/message"
 )
 
 // ErrNoExitStatus is returned by [Cmd.Run] if the session ended without
@@ -88,7 +88,7 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 
 	exited, code := false, 0
 	for {
-		typ, data, err := s.Receive(ctx)
+		typ, data, err := s.ch.Receive(ctx)
 		if err == io.EOF || err != nil && exited {
 			// The exit status follows all output, so nothing is missing even if
 			// the connection was lost before the end of the session.

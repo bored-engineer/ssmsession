@@ -2,14 +2,15 @@ package ssmsession
 
 import (
 	"context"
-	"errors"
 	"io"
 	"maps"
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 
-	"github.com/bored-engineer/go-ssm/message"
+	"github.com/bored-engineer/go-ssm/internal/message"
 )
 
 // Addr is the address of a connection tunnelled through a session.
@@ -48,8 +49,8 @@ type SSHInput struct {
 
 // DialSSH connects to the SSH server of a managed node. The connection is a
 // plain byte stream, suitable for ssh.NewClientConn or as an OpenSSH
-// ProxyCommand. Closing it terminates the session.
-func (c *Client) DialSSH(ctx context.Context, in *SSHInput) (net.Conn, error) {
+// ProxyCommand.
+func (c *Client) DialSSH(ctx context.Context, in *SSHInput) (*Conn, error) {
 	port, document := in.Port, in.DocumentName
 	if port == 0 {
 		port = 22
@@ -65,20 +66,24 @@ func (c *Client) DialSSH(ctx context.Context, in *SSHInput) (net.Conn, error) {
 	return newStreamConn(s, Addr{Target: in.Target, Port: port}), nil
 }
 
-// streamConn is a session carrying a single connection. [net.Pipe] provides
-// the deadline support.
-type streamConn struct {
-	net.Conn
-	s    *Session
+// Conn is a session that carries a single connection. Closing it terminates the
+// session.
+type Conn struct {
+	*session
+	pipe net.Conn // provides the deadline support
 	addr Addr
 	sent chan struct{} // closed once writes were handed to the session
 	once sync.Once
 	err  error
+
+	closed atomic.Bool
 }
 
-func newStreamConn(s *Session, addr Addr) *streamConn {
+var _ net.Conn = (*Conn)(nil)
+
+func newStreamConn(s *session, addr Addr) *Conn {
 	outer, inner := net.Pipe()
-	c := &streamConn{Conn: outer, s: s, addr: addr, sent: make(chan struct{})}
+	c := &Conn{session: s, pipe: outer, addr: addr, sent: make(chan struct{})}
 	go func() {
 		defer close(c.sent)
 		_, _ = io.Copy(onlyWriter{s.ch}, inner)
@@ -97,33 +102,43 @@ type (
 	onlyWriter struct{ io.Writer }
 )
 
-func (c *streamConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if err == io.EOF {
-		return n, c.eofError()
+// Read implements [net.Conn].
+func (c *Conn) Read(p []byte) (int, error) {
+	n, err := c.pipe.Read(p)
+	switch {
+	case err != nil && c.closed.Load():
+		err = net.ErrClosed
+	case err == io.EOF:
+		err = c.eofError()
 	}
 	return n, err
 }
 
-func (c *streamConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	if errors.Is(err, io.ErrClosedPipe) && c.s.Err() != nil {
-		return n, c.s.closedError()
+// Write implements [net.Conn].
+func (c *Conn) Write(p []byte) (int, error) {
+	n, err := c.pipe.Write(p)
+	switch {
+	case err != nil && c.closed.Load():
+		err = net.ErrClosed
+	case err == io.ErrClosedPipe && c.session.Err() != nil:
+		err = c.closedError()
 	}
 	return n, err
 }
 
 // eofError distinguishes an orderly end of the stream from a failure.
-func (c *streamConn) eofError() error {
-	if err := c.s.Err(); err != nil && err != io.EOF || c.s.CloseReason() != "" {
-		return c.s.closedError()
+func (c *Conn) eofError() error {
+	if err := c.session.Err(); err != nil && err != io.EOF || c.CloseReason() != "" {
+		return c.closedError()
 	}
 	return io.EOF
 }
 
-func (c *streamConn) Close() error {
+// Close delivers pending data and terminates the session.
+func (c *Conn) Close() error {
 	c.once.Do(func() {
-		_ = c.Conn.Close()
+		c.closed.Store(true)
+		_ = c.pipe.Close()
 		// Writes to a pipe return once they are read, wait for the last one to
 		// be sent. This can't block for long as the session is closed if the
 		// agent doesn't respond.
@@ -131,13 +146,25 @@ func (c *streamConn) Close() error {
 		defer cancel()
 		select {
 		case <-c.sent:
-		case <-c.s.Done():
+		case <-c.Done():
 		case <-ctx.Done():
 		}
-		c.err = c.s.Close()
+		c.err = c.session.Close()
 	})
 	return c.err
 }
 
-func (c *streamConn) LocalAddr() net.Addr  { return Addr{} }
-func (c *streamConn) RemoteAddr() net.Addr { return c.addr }
+// LocalAddr returns an empty [Addr].
+func (c *Conn) LocalAddr() net.Addr { return Addr{} }
+
+// RemoteAddr returns the [Addr] of the SSH server.
+func (c *Conn) RemoteAddr() net.Addr { return c.addr }
+
+// SetDeadline implements [net.Conn].
+func (c *Conn) SetDeadline(t time.Time) error { return c.pipe.SetDeadline(t) }
+
+// SetReadDeadline implements [net.Conn].
+func (c *Conn) SetReadDeadline(t time.Time) error { return c.pipe.SetReadDeadline(t) }
+
+// SetWriteDeadline implements [net.Conn].
+func (c *Conn) SetWriteDeadline(t time.Time) error { return c.pipe.SetWriteDeadline(t) }

@@ -22,9 +22,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
 	ssmsession "github.com/bored-engineer/go-ssm"
-	"github.com/bored-engineer/go-ssm/datachannel"
 	"github.com/bored-engineer/go-ssm/internal/fakessm"
-	"github.com/bored-engineer/go-ssm/message"
+	"github.com/bored-engineer/go-ssm/internal/message"
 )
 
 const target = "i-0123456789abcdef0"
@@ -272,8 +271,8 @@ func TestEndsWhileDisconnected(t *testing.T) {
 					t.Errorf("output = %q", out)
 				}
 				var status *ssmsession.ExitError
-				if exit == "" && !errors.Is(err, datachannel.ErrEnded) {
-					t.Errorf("Output = %v, want %v", err, datachannel.ErrEnded)
+				if exit == "" && !errors.Is(err, ssmsession.ErrEnded) {
+					t.Errorf("Output = %v, want %v", err, ssmsession.ErrEnded)
 				} else if exit != "" && (!errors.As(err, &status) || status.Code != 3) {
 					t.Errorf("Output = %v, want exit status 3", err)
 				}
@@ -751,6 +750,96 @@ func TestForwardDialContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkEcho(t, conn, 100)
+}
+
+// TestClosed checks that connections report being closed like those of net.
+func TestClosed(t *testing.T) {
+	addr := echoServer(t)
+	forward := func(version string, handler func(string) func(context.Context, *fakessm.Agent) string, closeForwarder bool) func(*testing.T) (io.ReadWriter, func()) {
+		return func(t *testing.T) (io.ReadWriter, func()) {
+			_, client, ctx := newClient(t, func(s *fakessm.Server) {
+				port(fakessm.PortProperties)(s)
+				s.AgentVersion = version
+				s.Handler = handler(addr)
+			})
+			f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := f.Dial(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !closeForwarder {
+				t.Cleanup(func() { f.Close() })
+				return conn, func() { conn.Close() }
+			}
+			return conn, func() {
+				if err := f.Close(); err != nil {
+					t.Errorf("Close = %v", err)
+				}
+				if _, err := f.Dial(ctx); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("Dial = %v", err)
+				}
+			}
+		}
+	}
+	basic := func(addr string) func(context.Context, *fakessm.Agent) string { return fakessm.Basic(addr, false) }
+	for name, open := range map[string]func(*testing.T) (io.ReadWriter, func()){
+		"mux conn":        forward("3.3.1611.0", fakessm.Mux, false),
+		"mux forwarder":   forward("3.3.1611.0", fakessm.Mux, true),
+		"basic conn":      forward("3.0.196.0", basic, false),
+		"basic forwarder": forward("3.0.196.0", basic, true),
+		"ssh": func(t *testing.T) (io.ReadWriter, func()) {
+			_, client, ctx := newClient(t, func(s *fakessm.Server) {
+				port(nil)(s)
+				s.Handler = fakessm.Basic(addr, true)
+			})
+			conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if conn.ID() == "" {
+				t.Error("no session ID")
+			}
+			return conn, func() { conn.Close() }
+		},
+		"shell": func(t *testing.T) (io.ReadWriter, func()) {
+			_, client, ctx := newClient(t, nil)
+			sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return sh, func() {
+				sh.Close()
+				if !errors.Is(sh.Err(), net.ErrClosed) {
+					t.Errorf("Err = %v", sh.Err())
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn, closeConn := open(t)
+			checkEcho(t, conn, 100)
+			blocked := make(chan error, 1)
+			go func() {
+				_, err := conn.Read(make([]byte, 1))
+				blocked <- err
+			}()
+			time.Sleep(20 * time.Millisecond)
+			closeConn()
+			if err := <-blocked; !errors.Is(err, net.ErrClosed) {
+				t.Errorf("blocked Read = %v", err)
+			}
+			if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("Read = %v", err)
+			}
+			if _, err := conn.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("Write = %v", err)
+			}
+		})
+	}
 }
 
 func TestForwardOldAgent(t *testing.T) {

@@ -32,14 +32,6 @@ sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: "i-0123456789abcdef0
 
 [examples/ssm](examples/ssm/main.go) is a small CLI with `shell`, `exec`, `forward` and `ssh` commands.
 
-## Packages
-
-| Package | Purpose |
-| --- | --- |
-| `ssmsession` (root) | Shells, commands, port forwarding and SSH |
-| `datachannel` | Reliable stream over websockets: handshake, retransmission, encryption, reconnection |
-| `message` | Wire format, without I/O |
-
 ## Targets
 
 | Node | Target |
@@ -61,7 +53,7 @@ The runtime ID of a container is returned by `ecs:DescribeTasks`.
 | Port forwarding with agents up to 3.0.196.0 (one connection at a time) | yes |
 | Local Unix sockets | yes, `Serve` accepts any `net.Listener` |
 | SSH (`AWS-StartSSHSession`), including to Windows | yes |
-| Custom session documents and parameters | yes, on every input or with `Client.Start` |
+| Custom session documents and parameters | yes, on every input |
 | KMS encryption | yes |
 | Resuming after connection loss (`ResumeSession`) | yes |
 | SigV4 signed `OpenDataChannel` | yes |
@@ -100,7 +92,7 @@ a `BadRequest` error that names the missing feature.
 - On Windows, sessions started at the same time on one node may fail with "The user name or password is incorrect",
   because the agent resets the password of `ssm-user` whenever a session starts. Start them one after another.
 - If a session ends while the client is disconnected, the remaining output and exit status are lost. This is reported
-  as `datachannel.ErrEnded`.
+  as `ErrEnded`.
 - Data is paced to about 1 MB/s per direction, like the official plugin does.
 
 ## Differences from the official plugin

@@ -31,7 +31,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	ssmsession "github.com/bored-engineer/go-ssm"
-	"github.com/bored-engineer/go-ssm/datachannel"
 )
 
 func setup(t *testing.T, optFns ...func(*ssmsession.Options)) (*ssmsession.Client, string, context.Context) {
@@ -244,8 +243,8 @@ func TestEndsWhileDisconnected(t *testing.T) {
 			},
 		}}
 	})
-	if err := client.Command(target, "sleep 4").Run(ctx); !errors.Is(err, datachannel.ErrEnded) {
-		t.Errorf("Run = %v, want %v", err, datachannel.ErrEnded)
+	if err := client.Command(target, "sleep 4").Run(ctx); !errors.Is(err, ssmsession.ErrEnded) {
+		t.Errorf("Run = %v, want %v", err, ssmsession.ErrEnded)
 	}
 }
 

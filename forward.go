@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bored-engineer/go-ssm/message"
+	"github.com/bored-engineer/go-ssm/internal/message"
 	"github.com/xtaci/smux"
 )
 
@@ -46,7 +46,7 @@ type ForwardInput struct {
 // ends if the destination refuses a connection. [ErrConnectionRefused] is then
 // only reported if the destination refused connections from the start.
 type Forwarder struct {
-	*Session
+	*session
 	addr Addr
 	impl interface {
 		dial(ctx context.Context) (net.Conn, error)
@@ -75,13 +75,13 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 	if err != nil {
 		return nil, err
 	}
-	f := &Forwarder{Session: s, addr: Addr{in.Target, in.Host, in.Port}}
+	f := &Forwarder{session: s, addr: Addr{in.Target, in.Host, in.Port}}
 
 	// Properties are controlled by the node: they only select the protocol.
 	var props struct {
 		Type string `json:"type"`
 	}
-	_ = json.Unmarshal(s.Handshake().Properties, &props)
+	_ = json.Unmarshal(s.ch.Handshake().Properties, &props)
 	switch {
 	case props.Type != "LocalPortForwarding":
 		err = fmt.Errorf("ssmsession: document %q does not support port forwarding", document)
@@ -186,18 +186,19 @@ func proxy(ctx context.Context, local, remote net.Conn) error {
 // Close closes all connections and terminates the session.
 func (f *Forwarder) Close() error {
 	f.impl.close()
-	return f.Session.Close()
+	return f.session.Close()
 }
 
 // muxForwarder carries many connections with the smux protocol.
 type muxForwarder struct {
-	s       *Session
+	s       *session
 	addr    Addr
 	mux     *smux.Session
+	closed  atomic.Bool
 	refused atomic.Int64 // number of ConnectToPortError flags
 }
 
-func newMuxForwarder(s *Session, addr Addr) (*muxForwarder, error) {
+func newMuxForwarder(s *session, addr Addr) (*muxForwarder, error) {
 	f := &muxForwarder{s: s, addr: addr}
 	cfg := smux.DefaultConfig()
 	// Keep-alives are data and would defeat the idle session timeout.
@@ -242,11 +243,14 @@ func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
 	}
 }
 
-func (f *muxForwarder) close() { _ = f.mux.Close() }
+func (f *muxForwarder) close() {
+	f.closed.Store(true)
+	_ = f.mux.Close()
+}
 
 // muxTransport adapts a session to the byte stream used by smux.
 type muxTransport struct {
-	s *Session
+	s *session
 	r payloadReader
 }
 
@@ -259,6 +263,7 @@ type muxConn struct {
 	f       *muxForwarder
 	refused int64
 	read    atomic.Bool
+	closed  atomic.Bool
 }
 
 func (c *muxConn) Read(p []byte) (int, error) {
@@ -273,7 +278,11 @@ func (c *muxConn) Read(p []byte) (int, error) {
 // is about, but the agent sends it just before closing the stream.
 func (c *muxConn) readError(err error) error {
 	switch {
-	case err != io.EOF:
+	case err == nil:
+		return nil
+	case c.closed.Load() || c.f.closed.Load():
+		return net.ErrClosed
+	case err != io.EOF && err != io.ErrClosedPipe:
 		return err
 	case c.f.s.Err() != nil:
 		return c.f.s.closedError()
@@ -281,6 +290,21 @@ func (c *muxConn) readError(err error) error {
 		return ErrConnectionRefused
 	}
 	return err
+}
+
+func (c *muxConn) Write(p []byte) (int, error) {
+	n, err := c.Stream.Write(p)
+	if err != nil && (c.closed.Load() || c.f.closed.Load()) {
+		err = net.ErrClosed
+	}
+	return n, err
+}
+
+func (c *muxConn) Close() error {
+	if c.closed.Swap(true) {
+		return net.ErrClosed
+	}
+	return c.Stream.Close()
 }
 
 // WriteTo hides the method of smux.Stream, which would bypass Read.
@@ -294,16 +318,18 @@ func (c *muxConn) RemoteAddr() net.Addr { return c.f.addr }
 // data after a DisconnectToPort flag, for which an empty payload is sufficient.
 // It does not report when the destination closes a connection.
 type basicForwarder struct {
-	s    *Session
+	s    *session
 	addr Addr
 	slot chan struct{} // held by the open connection
 
 	mu  sync.Mutex
 	cur net.Conn // inner end of the current connection
 	eof bool     // set once receive has returned
+
+	closed atomic.Bool
 }
 
-func newBasicForwarder(s *Session, addr Addr) *basicForwarder {
+func newBasicForwarder(s *session, addr Addr) *basicForwarder {
 	f := &basicForwarder{s: s, addr: addr, slot: make(chan struct{}, 1)}
 	go f.receive()
 	// The agent has already connected. Until the first Dial that connection may
@@ -382,6 +408,7 @@ func (f *basicForwarder) dial(ctx context.Context) (net.Conn, error) {
 }
 
 func (f *basicForwarder) close() {
+	f.closed.Store(true)
 	f.mu.Lock()
 	if f.cur != nil {
 		_ = f.cur.Close()
@@ -397,15 +424,37 @@ func (f *basicForwarder) close() {
 
 type basicConn struct {
 	net.Conn
-	f *basicForwarder
+	f      *basicForwarder
+	closed atomic.Bool
 }
 
 func (c *basicConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if err == io.EOF && c.f.s.Err() != nil {
-		err = c.f.s.closedError()
+	return n, c.error(err)
+}
+
+func (c *basicConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	return n, c.error(err)
+}
+
+func (c *basicConn) error(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case c.closed.Load() || c.f.closed.Load():
+		return net.ErrClosed
+	case (err == io.EOF || err == io.ErrClosedPipe) && c.f.s.Err() != nil:
+		return c.f.s.closedError()
 	}
-	return n, err
+	return err
+}
+
+func (c *basicConn) Close() error {
+	if c.closed.Swap(true) {
+		return net.ErrClosed
+	}
+	return c.Conn.Close()
 }
 
 func (c *basicConn) LocalAddr() net.Addr  { return Addr{} }
