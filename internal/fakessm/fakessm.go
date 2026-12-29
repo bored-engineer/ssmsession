@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/aws/smithy-go"
 	"github.com/bored-engineer/go-ssm/message"
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
@@ -44,6 +45,8 @@ type Server struct {
 	ResumeErr     error
 	ResumeExpired bool
 	TerminateErr  error
+	// OnResume, if set, is called after a token was issued by ResumeSession.
+	OnResume func()
 
 	http *httptest.Server
 
@@ -129,10 +132,15 @@ func (s *Server) StartSession(_ context.Context, in *ssm.StartSessionInput, _ ..
 
 // ResumeSession implements the SSM API.
 func (s *Server) ResumeSession(_ context.Context, in *ssm.ResumeSessionInput, _ ...func(*ssm.Options)) (*ssm.ResumeSessionOutput, error) {
+	if s.OnResume != nil {
+		defer s.OnResume()
+	}
 	defer s.Lock()()
 	s.Resumed++
 	a := s.agents[*in.SessionId]
 	switch {
+	case a != nil && a.Ended():
+		return nil, &smithy.GenericAPIError{Code: "ValidationException", Message: "Session is not in a valid state"}
 	case s.ResumeErr != nil:
 		return nil, s.ResumeErr
 	case a == nil:
@@ -243,6 +251,26 @@ type outgoing struct {
 	seq   int64
 	frame []byte
 	sent  time.Time
+}
+
+// Ended reports whether the session has ended.
+func (a *Agent) Ended() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ended
+}
+
+// Drain waits until the client acknowledged all payloads.
+func (a *Agent) Drain() {
+	for a.ctx.Err() == nil {
+		a.mu.Lock()
+		n := len(a.out)
+		a.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // Disconnect drops the websocket.
@@ -484,6 +512,9 @@ func (a *Agent) resend() {
 func (a *Agent) handle(m *message.Message) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.ended {
+		return // like AWS, stay silent
+	}
 	switch m.Type {
 	case message.Acknowledge:
 		var ack map[string]any

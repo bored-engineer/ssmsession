@@ -42,12 +42,20 @@ const (
 	healthyAfter = 10 * time.Second
 )
 
+// verifyAfter are the delays after which a resumed connection that received
+// nothing is verified.
+var verifyAfter = []time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
+
 var (
 	// ErrClosed is returned after [Channel.Close].
 	ErrClosed = errors.New("datachannel: closed")
 	// ErrUnacknowledged is returned when the agent stops acknowledging
 	// messages for longer than [Config.ResendTimeout].
 	ErrUnacknowledged = errors.New("datachannel: timed out waiting for acknowledgement")
+	// ErrEnded is returned if the remote side ended the session while the
+	// client was disconnected. Output may have been lost. [Config.Connect] and
+	// [Config.Verify] should return it as a [Permanent] error.
+	ErrEnded = errors.New("datachannel: the session ended while disconnected")
 )
 
 type permanentError struct{ error }
@@ -64,6 +72,11 @@ type Config struct {
 	// first connection and true once an earlier connection was established.
 	// It is retried with backoff unless it returns a [Permanent] error.
 	Connect func(ctx context.Context, resume bool) (Transport, error)
+	// Verify returns a [Permanent] error if the session no longer exists, other
+	// errors are ignored. It is called if a resumed connection stays silent,
+	// because the gateway accepts connections to sessions that have just ended
+	// without telling the client. It is never called concurrently with Connect.
+	Verify func(ctx context.Context) error
 	// DataKey generates a 64 byte data key with the KMS key requested by the
 	// agent. If nil, sessions that require encryption fail.
 	DataKey func(ctx context.Context, keyID string) (plaintext, ciphertext []byte, err error)
@@ -411,10 +424,10 @@ func (c *Channel) run() {
 		t, err := c.cfg.Connect(ctx, resume)
 		cancel()
 		if err == nil {
-			resume = true
 			connected := time.Now()
 			var received bool
-			received, err = c.serve(t)
+			received, err = c.serve(t, resume)
+			resume = true
 			_ = t.Close()
 			if received || time.Since(connected) > healthyAfter {
 				attempt, downSince = 1, time.Now()
@@ -436,7 +449,7 @@ func (c *Channel) run() {
 }
 
 // serve reads from t until it fails or the channel is done.
-func (c *Channel) serve(t Transport) (received bool, err error) {
+func (c *Channel) serve(t Transport, resumed bool) (received bool, err error) {
 	// Publish the transport together with a snapshot of everything the agent
 	// may have missed, later messages are written by Send itself.
 	c.mu.Lock()
@@ -469,6 +482,10 @@ func (c *Channel) serve(t Transport) (received bool, err error) {
 		}
 	})
 	wg.Go(func() { c.pingLoop(ctx, t) })
+	if resumed && c.cfg.Verify != nil {
+		activity := c.activity.Load()
+		wg.Go(func() { c.verifyLoop(ctx, activity) })
+	}
 	// Acknowledgements are written by another goroutine because reading must
 	// never wait for writing: if the peer does the same, both sides deadlock
 	// once the socket buffers are full.
@@ -528,6 +545,23 @@ func (c *Channel) pingLoop(ctx context.Context, t Transport) {
 		if err != nil && ctx.Err() == nil && !c.blocked.Load() && c.activity.Load() == activity {
 			c.cfg.Logger.Debug("ping failed", "error", err)
 			_ = t.Close()
+			return
+		}
+	}
+}
+
+// verifyLoop ends the channel if the session no longer exists. It returns once
+// the read loop made progress since activity.
+func (c *Channel) verifyLoop(ctx context.Context, activity uint64) {
+	for _, delay := range verifyAfter {
+		if c.sleep(ctx, delay) != nil || c.activity.Load() != activity {
+			return
+		}
+		vctx, cancel := context.WithTimeout(ctx, dialTimeout)
+		err := c.cfg.Verify(vctx)
+		cancel()
+		if permanent := (permanentError{}); errors.As(err, &permanent) {
+			c.finish(err, "")
 			return
 		}
 	}

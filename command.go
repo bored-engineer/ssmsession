@@ -32,6 +32,12 @@ func (e *ExitError) Error() string { return "ssmsession: exit status " + strconv
 // The agent treats output as UTF-8 text and may alter other data, so binary
 // output should be encoded, for example with base64.
 //
+// On Windows, commands are run by PowerShell and double quotes are removed by
+// the agent unless they are escaped with a backslash. The agent also resets the
+// password of the user running the session whenever one starts, so sessions
+// started at the same time on one node may fail with "The user name or password
+// is incorrect" before running the command.
+//
 // A Cmd must be created with [Client.Command].
 type Cmd struct {
 	// Target is the managed node, see [ShellInput].
@@ -81,7 +87,9 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 	exited, code := false, 0
 	for {
 		typ, data, err := s.Receive(ctx)
-		if err == io.EOF {
+		if err == io.EOF || err != nil && exited {
+			// The exit status follows all output, so nothing is missing even if
+			// the connection was lost before the end of the session.
 			break
 		} else if err != nil {
 			return err

@@ -6,6 +6,7 @@ replace github.com/bored-engineer/go-ssm => ../
 
 require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.4
+	github.com/aws/aws-sdk-go-v2/service/kms v1.66.1
 	github.com/bored-engineer/go-ssm v0.0.0-00010101000000-000000000000
 	golang.org/x/term v0.49.0
 )
@@ -19,7 +20,6 @@ require (
 	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.21 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.33 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.21 // indirect
-	github.com/aws/aws-sdk-go-v2/service/kms v1.66.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/signin v1.16.4 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.86.4 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.4 // indirect

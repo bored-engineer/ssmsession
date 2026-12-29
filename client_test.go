@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
 	ssmsession "github.com/bored-engineer/go-ssm"
+	"github.com/bored-engineer/go-ssm/datachannel"
 	"github.com/bored-engineer/go-ssm/internal/fakessm"
 	"github.com/bored-engineer/go-ssm/message"
 )
@@ -229,6 +230,55 @@ func TestReconnect(t *testing.T) {
 	defer srv.Lock()()
 	if srv.Resumed == 0 {
 		t.Error("the session was never resumed")
+	}
+}
+
+// TestEndsWhileDisconnected ends the session before or after ResumeSession. In
+// the latter case the connection succeeds, but the client is told nothing.
+func TestEndsWhileDisconnected(t *testing.T) {
+	for _, when := range []string{"before resume", "after resume"} {
+		for _, exit := range []string{"", "EXIT_CODE: 3"} {
+			t.Run(when+"/"+exit, func(t *testing.T) {
+				t.Parallel()
+				resumed := make(chan struct{})
+				var once sync.Once
+				srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+					s.SessionType = message.NonInteractiveCommands
+					s.Handler = func(_ context.Context, a *fakessm.Agent) string {
+						a.Send(message.Output, []byte("out"))
+						if exit != "" {
+							a.Send(message.ExitCode, []byte(exit))
+						}
+						a.Drain()
+						a.Disconnect()
+						if when == "after resume" {
+							<-resumed
+						}
+						return ""
+					}
+				})
+				if when == "after resume" {
+					srv.OnResume = func() {
+						once.Do(func() {
+							close(resumed)
+							for !srv.Agent().Ended() {
+								time.Sleep(time.Millisecond)
+							}
+						})
+					}
+				}
+				out, err := client.Command(target, "x").Output(ctx)
+				if string(out) != "out" {
+					t.Errorf("output = %q", out)
+				}
+				var status *ssmsession.ExitError
+				if exit == "" && !errors.Is(err, datachannel.ErrEnded) {
+					t.Errorf("Output = %v, want %v", err, datachannel.ErrEnded)
+				} else if exit != "" && (!errors.As(err, &status) || status.Code != 3) {
+					t.Errorf("Output = %v, want exit status 3", err)
+				}
+			})
+		}
 	}
 }
 

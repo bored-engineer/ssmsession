@@ -122,6 +122,7 @@ func (c *Client) Start(ctx context.Context, in *ssm.StartSessionInput) (*Session
 	}
 	s.ch, err = datachannel.Open(ctx, datachannel.Config{
 		Connect:          conn.connect,
+		Verify:           conn.verify,
 		DataKey:          c.dataKey(s.id, aws.ToString(in.Target)),
 		ClientVersion:    c.opts.ClientVersion,
 		Logger:           c.opts.Logger.With("session_id", s.id),
@@ -213,8 +214,8 @@ func (s *Session) terminate(ctx context.Context) error {
 	return fmt.Errorf("ssmsession: terminating session %s: %w", s.id, err)
 }
 
-// alreadyEnded reports whether TerminateSession failed because the remote side
-// ended the session first. The API has no dedicated error for this.
+// alreadyEnded reports whether ResumeSession or TerminateSession failed because
+// the session has ended. The API has no dedicated error for this.
 func alreadyEnded(err error) bool {
 	if gone := (*types.DoesNotExistException)(nil); errors.As(err, &gone) {
 		return true
@@ -263,11 +264,9 @@ type connector struct {
 
 func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Transport, error) {
 	if resume {
-		out, err := c.client.opts.SSM.ResumeSession(ctx, &ssm.ResumeSessionInput{SessionId: &c.id})
-		if gone := (*types.DoesNotExistException)(nil); errors.As(err, &gone) {
-			return nil, datachannel.Permanent(err)
-		} else if err != nil {
-			return nil, fmt.Errorf("resuming session: %w", err)
+		out, err := c.resume(ctx)
+		if err != nil {
+			return nil, err
 		}
 		c.token = aws.ToString(out.TokenValue)
 		if c.token == "" {
@@ -286,6 +285,23 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 		cfg.Sign = c.client.sign
 	}
 	return datachannel.DialWebsocket(ctx, cfg)
+}
+
+func (c *connector) resume(ctx context.Context) (*ssm.ResumeSessionOutput, error) {
+	out, err := c.client.opts.SSM.ResumeSession(ctx, &ssm.ResumeSessionInput{SessionId: &c.id})
+	if err != nil && alreadyEnded(err) {
+		return nil, datachannel.Permanent(datachannel.ErrEnded)
+	} else if err != nil {
+		return nil, fmt.Errorf("resuming session: %w", err)
+	}
+	return out, nil
+}
+
+// verify checks that the session still exists. Resuming a session does not
+// disturb its current connection, and needs no additional permissions.
+func (c *connector) verify(ctx context.Context) error {
+	_, err := c.resume(ctx)
+	return err
 }
 
 var emptyPayloadHash = func() string {

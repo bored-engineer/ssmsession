@@ -5,8 +5,8 @@ It speaks the data channel protocol natively: the `session-manager-plugin` binar
 library prints, handles signals or exits the process.
 
 > **Status:** early, the API may change. Tested against an in-process imitation of the service and agent, and against
-> an Amazon Linux 2023 instance with agent 3.3.5828.0. KMS encryption, Windows nodes and agents without port
-> multiplexing have only been tested against the imitation.
+> Amazon Linux 2023 and Windows Server 2022 instances with agent 3.3.5828.0, with and without KMS encryption. Agents
+> without port multiplexing have only been tested against the imitation.
 
 ```go
 import ssmsession "github.com/bored-engineer/go-ssm"
@@ -65,6 +65,10 @@ sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: "i-0123456789abcdef0
 - Port forwarding has no half-close. The agent closes the destination once the client stops sending.
 - The agent does not say which connection it failed to establish, so `ErrConnectionRefused` may be attributed to
   another connection opened at the same time.
+- On Windows, sessions started at the same time on one node may fail with "The user name or password is incorrect",
+  because the agent resets the password of `ssm-user` whenever a session starts. Start them one after another.
+- If a session ends while the client is disconnected, the remaining output and exit status are lost. This is reported
+  as `datachannel.ErrEnded`.
 - Data is paced to about 1 MB/s per direction, like the official plugin does.
 
 ## Differences from the official plugin
@@ -87,3 +91,6 @@ encrypted. Policies may also require `ssmmessages:OpenDataChannel`.
 ```bash
 cd examples && SSM_TEST_TARGET=i-0123456789abcdef0 go test -v ./live
 ```
+
+Windows nodes and KMS encryption need the additional variables described in
+[examples/live/live_test.go](examples/live/live_test.go).

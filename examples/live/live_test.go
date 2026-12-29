@@ -2,6 +2,14 @@
 // It is skipped unless SSM_TEST_TARGET is set:
 //
 //	SSM_TEST_TARGET=i-0123456789abcdef0 go test -v ./live
+//
+// Windows nodes and KMS encryption are tested if these are set as well:
+//
+//	SSM_TEST_WINDOWS_TARGET        a node running Windows
+//	SSM_TEST_KMS_SHELL_DOCUMENT    a Standard_Stream document with a kmsKeyId
+//	SSM_TEST_KMS_COMMAND_DOCUMENT  a NonInteractiveCommands document with a
+//	                               kmsKeyId and the parameters of
+//	                               AWS-StartNonInteractiveCommand
 package live
 
 import (
@@ -17,20 +25,38 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	ssmsession "github.com/bored-engineer/go-ssm"
+	"github.com/bored-engineer/go-ssm/datachannel"
 )
 
 func setup(t *testing.T, optFns ...func(*ssmsession.Options)) (*ssmsession.Client, string, context.Context) {
 	t.Helper()
-	target := os.Getenv("SSM_TEST_TARGET")
-	if target == "" {
-		t.Skip("SSM_TEST_TARGET is not set")
+	return setupTarget(t, "SSM_TEST_TARGET", optFns...)
+}
+
+func env(t *testing.T, name string) string {
+	t.Helper()
+	value := os.Getenv(name)
+	if value == "" {
+		t.Skip(name + " is not set")
 	}
+	return value
+}
+
+func setupTarget(t *testing.T, name string, optFns ...func(*ssmsession.Options)) (*ssmsession.Client, string, context.Context) {
+	t.Helper()
+	target := env(t, name)
 	t.Parallel()
+	if name == windowsTarget {
+		// See ssmsession.Cmd: concurrent starts are unreliable on Windows.
+		windowsMu.Lock()
+		t.Cleanup(windowsMu.Unlock)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
 	cfg, err := config.LoadDefaultConfig(ctx)
@@ -199,8 +225,37 @@ func TestForwardRemoteHost(t *testing.T) {
 	}
 }
 
+// TestEndsWhileDisconnected delays the reconnect until the command is done.
+func TestEndsWhileDisconnected(t *testing.T) {
+	var dials atomic.Int64
+	client, target, ctx := setup(t, func(o *ssmsession.Options) {
+		o.HTTPClient = &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				n := dials.Add(1)
+				if n == 2 {
+					time.Sleep(8 * time.Second)
+				}
+				conn, err := new(net.Dialer).DialContext(ctx, network, addr)
+				if err == nil && n == 1 {
+					time.AfterFunc(2*time.Second, func() { conn.Close() })
+				}
+				return conn, err
+			},
+		}}
+	})
+	if err := client.Command(target, "sleep 4").Run(ctx); !errors.Is(err, datachannel.ErrEnded) {
+		t.Errorf("Run = %v, want %v", err, datachannel.ErrEnded)
+	}
+}
+
 // TestReconnect uploads through a shell while its websocket is being cut.
-func TestReconnect(t *testing.T) {
+func TestReconnect(t *testing.T) { testReconnect(t, "") }
+
+func TestEncryptedReconnect(t *testing.T) {
+	testReconnect(t, env(t, "SSM_TEST_KMS_SHELL_DOCUMENT"))
+}
+
+func testReconnect(t *testing.T, document string) {
 	var (
 		mu    sync.Mutex
 		conns []net.Conn
@@ -218,11 +273,14 @@ func TestReconnect(t *testing.T) {
 			},
 		}}
 	})
-	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, DocumentName: document})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sh.Close()
+	if got := sh.Handshake().Encrypted; got != (document != "") {
+		t.Errorf("Encrypted = %v", got)
+	}
 	cut := func() {
 		mu.Lock()
 		defer mu.Unlock()
