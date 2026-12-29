@@ -1,0 +1,179 @@
+# Registers the runners as nodes of Systems Manager and runs the live tests
+# against them. ../e2e-aws.yml has the AWS side. It needs these variables of the
+# repository, and is skipped without them:
+#
+#   E2E_ROLE_ARN    the WorkflowRoleArn output of the stack
+#   E2E_AWS_REGION  the region of the stack
+name: e2e
+
+# Never add pull requests here: their code would run with access to AWS. The role
+# only trusts the main branch as well.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+# The cleanup removes all nodes, so runs must not overlap.
+concurrency:
+  group: e2e
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NAME: ssmsession-e2e # name of the node role, without -node, and value of the Name tag
+
+jobs:
+  test:
+    if: vars.E2E_ROLE_ARN != '' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: SSM_TEST_TARGET
+          - os: windows-latest
+            target: SSM_TEST_WINDOWS_TARGET
+          # AWS does not support registering Macs outside of EC2.
+          - os: macos-latest
+            target: SSM_TEST_TARGET
+            experimental: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental || false }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: examples/go.sum
+      - name: Build tests
+        working-directory: examples
+        run: go test -c -race -o "$RUNNER_TEMP/live.test.exe" ./live
+
+      - name: Install agent (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsS --retry 3 -o "$RUNNER_TEMP/agent.deb" "$PACKAGES/debian_amd64/amazon-ssm-agent.deb"
+          sudo dpkg -i "$RUNNER_TEMP/agent.deb"
+          sudo systemctl stop amazon-ssm-agent
+          sudo systemctl start ssh
+        env: &packages
+          PACKAGES: https://amazon-ssm-${{ vars.E2E_AWS_REGION }}.s3.${{ vars.E2E_AWS_REGION }}.amazonaws.com/latest
+      - name: Install agent (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsS --retry 3 -o "$RUNNER_TEMP/agent.pkg" "$PACKAGES/darwin_arm64/amazon-ssm-agent.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/agent.pkg" -target /
+          sudo launchctl bootout system/com.amazon.aws.ssm || true
+          sudo launchctl enable system/com.openssh.sshd
+          sudo launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist || true
+        env: *packages
+      - name: Install agent (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = "$env:RUNNER_TEMP\AmazonSSMAgentSetup.exe"
+          Invoke-WebRequest "$env:PACKAGES/windows_amd64/AmazonSSMAgentSetup.exe" -OutFile $setup -MaximumRetryCount 3
+          Start-Process $setup -ArgumentList '/install', '/quiet', '/norestart' -Wait
+          Stop-Service AmazonSSMAgent
+          # The port forwarding test connects to it.
+          Enable-PSRemoting -Force -SkipNetworkProfileCheck
+        env: *packages
+
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.E2E_ROLE_ARN }}
+          role-session-name: ssmsession-e2e-${{ github.run_id }}
+          aws-region: ${{ vars.E2E_AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Register node
+        run: |
+          expires="$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)"
+          activation="$(aws ssm create-activation --iam-role "$NAME-node" --default-instance-name "$NAME" \
+            --registration-limit 1 --expiration-date "$expires" --tags "Key=Name,Value=$NAME" \
+            --query '[ActivationId,ActivationCode]' --output text | tr -d '\r')"
+          read -r id code <<< "$activation"
+          echo "::add-mask::$code"
+          register=(-register -y -id "$id" -code "$code" -region "$AWS_REGION")
+          case "$RUNNER_OS" in
+          Linux)
+            sudo amazon-ssm-agent "${register[@]}"
+            sudo systemctl start amazon-ssm-agent
+            ;;
+          macOS)
+            sudo /opt/aws/ssm/bin/amazon-ssm-agent "${register[@]}"
+            sudo launchctl bootstrap system /Library/LaunchDaemons/com.amazon.aws.ssm.plist
+            ;;
+          Windows)
+            "$PROGRAMFILES/Amazon/SSM/amazon-ssm-agent.exe" "${register[@]}"
+            net start AmazonSSMAgent
+            ;;
+          esac
+          # Nodes are listed before they accept sessions.
+          for _ in {1..30}; do
+            node="$(aws ssm describe-instance-information --filters "Key=ActivationIds,Values=$id" \
+              --query 'InstanceInformationList[0].InstanceId' --output text | tr -d '\r')"
+            if [[ "$node" == mi-* ]]; then
+              status="$(aws ssm get-connection-status --target "$node" --query Status --output text | tr -d '\r')"
+              if [[ "$status" == connected ]]; then
+                echo "$TARGET=$node" >> "$GITHUB_ENV"
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          echo "::error::the node did not connect"
+          exit 1
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Run tests
+        run: '"$RUNNER_TEMP/live.test.exe" -test.v -test.timeout 10m'
+      - name: Show agent log
+        if: failure() && runner.os != 'Windows'
+        run: sudo tail -n 200 /var/log/amazon/ssm/amazon-ssm-agent.log
+      - name: Show agent log (Windows)
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: Get-Content "$env:ProgramData\Amazon\SSM\Logs\amazon-ssm-agent.log" -Tail 200
+
+  # In a job of its own so that it also runs if a test job is cancelled or its
+  # runner is lost. It includes what earlier runs may have left behind.
+  cleanup:
+    needs: test
+    if: always() && needs.test.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.E2E_ROLE_ARN }}
+          role-session-name: ssmsession-e2e-${{ github.run_id }}
+          aws-region: ${{ vars.E2E_AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Remove activations and nodes
+        run: |
+          activations="$(aws ssm describe-activations --filters "FilterKey=DefaultInstanceName,FilterValues=$NAME" \
+            --query 'ActivationList[].[ActivationId]' --output text)"
+          for id in $activations; do
+            aws ssm delete-activation --activation-id "$id"
+          done
+          nodes="$(aws ssm describe-instance-information --filters "Key=tag:Name,Values=$NAME" \
+            --query 'InstanceInformationList[].[InstanceId]' --output text)"
+          for id in $nodes; do
+            aws ssm deregister-managed-instance --instance-id "$id"
+          done

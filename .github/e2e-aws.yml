@@ -1,0 +1,151 @@
+# The AWS resources used by workflows/e2e.yml. Prefer an AWS account without
+# anything else in it: some of the actions can't be limited to the test nodes.
+#
+#   aws cloudformation deploy --stack-name ssmsession-e2e \
+#     --template-file .github/e2e-aws.yml --capabilities CAPABILITY_NAMED_IAM
+#
+# Add CreateOIDCProvider=true to --parameter-overrides if the account does not
+# have a provider for GitHub Actions yet.
+AWSTemplateFormatVersion: '2010-09-09'
+Description: End-to-end tests of github.com/bored-engineer/ssmsession
+
+Parameters:
+  Subject:
+    Description: >-
+      The workflow runs that may assume the role. GitHub includes the immutable IDs
+      of the owner and the repository, see
+      https://api.github.com/repos/bored-engineer/ssmsession/actions/oidc/customization/sub
+    Type: String
+    Default: repo:bored-engineer@541842/ssmsession@1517054901:ref:refs/heads/main
+  CreateOIDCProvider:
+    Description: An account can only have one provider for GitHub Actions.
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+
+Conditions:
+  CreateOIDCProvider: !Equals [!Ref CreateOIDCProvider, 'true']
+
+Resources:
+  OIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOIDCProvider
+    DeletionPolicy: Retain # other workflows may have started to use it
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  # Assumed by the SSM agent on the runners. AmazonSSMManagedInstanceCore is not
+  # used because it allows reading all parameters in the Parameter Store.
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ssmsession-e2e-node
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ssm.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+              ArnLike: {aws:SourceArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:*'}
+      Policies:
+        - PolicyName: sessions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: '*'
+
+  # Assumed by the workflow.
+  WorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ssmsession-e2e-workflow
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref Subject
+              # Session IDs start with this name, which limits the role to its own.
+              StringLike: {sts:RoleSessionName: ssmsession-e2e-*}
+      Policies:
+        - PolicyName: nodes
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CreateTaggedActivations
+                Effect: Allow
+                Action: ssm:CreateActivation
+                Resource: '*'
+                Condition:
+                  StringEquals: {aws:RequestTag/Name: ssmsession-e2e}
+              - Sid: TagActivations # checked against the role of the activation
+                Effect: Allow
+                Action: ssm:AddTagsToResource
+                Resource: !GetAtt NodeRole.Arn
+                Condition:
+                  StringEquals: {aws:RequestTag/Name: ssmsession-e2e}
+              - Sid: UseNodeRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt NodeRole.Arn
+                Condition:
+                  StringEquals: {iam:PassedToService: ssm.amazonaws.com}
+              - Sid: NotRestrictable # these support neither resources nor tags
+                Effect: Allow
+                Action:
+                  - ssm:DeleteActivation
+                  - ssm:DescribeActivations
+                  - ssm:DescribeInstanceInformation
+                Resource: '*'
+              - Sid: UseTaggedNodes
+                Effect: Allow
+                Action:
+                  - ssm:DeregisterManagedInstance
+                  - ssm:GetConnectionStatus
+                  - ssm:StartSession
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:managed-instance/*'
+                Condition:
+                  StringEquals: {ssm:resourceTag/Name: ssmsession-e2e}
+        - PolicyName: sessions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: UseDocuments
+                Effect: Allow
+                Action: ssm:StartSession
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/SSM-SessionManagerRunShell'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartInteractiveCommand'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartNonInteractiveCommand'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartPortForwardingSession'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartPortForwardingSessionToRemoteHost'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-StartSSHSession'
+              - Sid: UseOwnSessions
+                Effect: Allow
+                Action:
+                  - ssm:ResumeSession
+                  - ssm:TerminateSession
+                  - ssmmessages:OpenDataChannel
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:session/ssmsession-e2e-*'
+
+Outputs:
+  WorkflowRoleArn:
+    Description: The value of the E2E_ROLE_ARN variable of the repository.
+    Value: !GetAtt WorkflowRole.Arn

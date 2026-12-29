@@ -139,7 +139,7 @@ func TestInteractiveCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sh.Close()
-	if out, err := io.ReadAll(sh); err != nil || !strings.Contains(string(out), "/dev/pts/") {
+	if out, err := io.ReadAll(sh); err != nil || !strings.Contains(string(out), "/dev/") {
 		t.Errorf("output = %q, %v", out, err)
 	}
 }
