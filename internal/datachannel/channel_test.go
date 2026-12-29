@@ -244,6 +244,61 @@ func TestSlowAcknowledgements(t *testing.T) {
 	}
 }
 
+func TestLostMessage(t *testing.T) {
+	const lost = 20
+	for name, tc := range map[string]struct {
+		n int64
+		// drop reports whether to drop the lost message, given the highest
+		// sequence number sent so far.
+		drop func(sent int64) bool
+		want error
+	}{
+		"recovered": {5000, func(sent int64) bool { return sent < 4999 }, io.EOF},
+		// The agent ends the session if messages stay unacknowledged for 2s.
+		"never recovered":                      {50, func(int64) bool { return true }, io.ErrUnexpectedEOF},
+		"recovered after exceeding the buffer": {12000, func(sent int64) bool { return sent < 11999 }, io.ErrUnexpectedEOF},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, ch := open(t, func(s *fakessm.Server) {
+				s.SkipHandshake = true
+				var sent int64
+				s.ToClient = func(b []byte) [][]byte {
+					var m message.Message
+					if m.UnmarshalBinary(b) == nil && m.Type == message.OutputStreamData {
+						sent = max(sent, m.SequenceNumber)
+						if m.SequenceNumber == lost && tc.drop(sent) {
+							return nil
+						}
+					}
+					return [][]byte{b}
+				}
+				s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+					for range tc.n {
+						a.Send(message.Output, []byte("x"))
+					}
+					return "done"
+				}
+			}, datachannel.Config{})
+			var total int64
+			for {
+				_, b, err := ch.Receive(t.Context())
+				if err == nil {
+					total += int64(len(b))
+					continue
+				}
+				if !errors.Is(err, tc.want) {
+					t.Errorf("Receive = %v, want %v", err, tc.want)
+				}
+				break
+			}
+			if complete := total == tc.n; complete != (tc.want == io.EOF) {
+				t.Errorf("received %d of %d messages", total, tc.n)
+			}
+		})
+	}
+}
+
 func TestSendContext(t *testing.T) {
 	t.Parallel()
 	stall, release := make(chan struct{}), make(chan struct{})

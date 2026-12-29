@@ -29,8 +29,13 @@ const (
 
 	// maxPayload is the largest Output payload sent in a single message.
 	maxPayload = 1024
-	// window bounds the unacknowledged messages in each direction.
+	// window bounds the unacknowledged messages sent, and the received payloads
+	// that wait for Receive.
 	window = 1024
+	// reorderWindow bounds the messages buffered after a missing one. The agent
+	// keeps sending regardless of it, and resends messages one at a time, so
+	// dropping them is slow to recover from. The official plugin uses the same.
+	reorderWindow = 10000
 	// maxAcks bounds the memory used if acknowledgements can't be written.
 	maxAcks = 64 * window
 
@@ -158,6 +163,7 @@ type Channel struct {
 	acks         *ackQueue // to the current transport
 	expected     int64
 	reorder      map[int64]*message.Message
+	seen         int64 // one more than the highest sequence number received
 	sawHandshake bool
 	isReady      bool
 
@@ -668,8 +674,8 @@ func (c *Channel) handle(m *message.Message) error {
 			c.cfg.Logger.Warn("malformed channel_closed message", "error", err)
 		}
 		end := io.EOF
-		if len(c.reorder) != 0 {
-			end = fmt.Errorf("datachannel: missing sequence %d with %d later messages buffered: %w", c.expected, len(c.reorder), io.ErrUnexpectedEOF)
+		if c.seen > c.expected {
+			end = fmt.Errorf("datachannel: the session ended without message %d of at least %d: %w", c.expected, c.seen, io.ErrUnexpectedEOF)
 		}
 		c.finish(end, closed.Output)
 	case message.StartPublication, message.PausePublication:
@@ -701,12 +707,13 @@ func (c *Channel) handleAck(seq int64) {
 }
 
 func (c *Channel) handleOutput(m *message.Message) error {
+	c.seen = max(c.seen, m.SequenceNumber+1)
 	switch ahead := m.SequenceNumber - c.expected; {
 	case ahead < 0:
 		// A duplicate, the earlier acknowledgement may have been lost.
 		c.ack(m)
 		return nil
-	case ahead > window:
+	case ahead > reorderWindow:
 		return nil // the agent will retransmit it
 	case ahead > 0:
 		c.reorder[m.SequenceNumber] = m
