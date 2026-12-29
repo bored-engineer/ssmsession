@@ -31,6 +31,8 @@ const (
 	maxPayload = 1024
 	// window bounds the unacknowledged messages in each direction.
 	window = 1024
+	// maxAcks bounds the memory used if acknowledgements can't be written.
+	maxAcks = 64 * window
 
 	initialRTO   = 200 * time.Millisecond
 	maxRTO       = time.Second
@@ -151,7 +153,7 @@ type Channel struct {
 	rto       rtoEstimator
 
 	// Owned by the read loop.
-	acks         chan []byte // to the current transport
+	acks         *ackQueue // to the current transport
 	expected     int64
 	reorder      map[int64]*message.Message
 	sawHandshake bool
@@ -497,15 +499,20 @@ func (c *Channel) serve(t Transport, resumed bool) (received bool, err error) {
 	// Acknowledgements are written by another goroutine because reading must
 	// never wait for writing: if the peer does the same, both sides deadlock
 	// once the socket buffers are full.
-	acks := make(chan []byte, window)
+	acks := &ackQueue{ready: make(chan struct{}, 1)}
 	c.acks = acks
 	wg.Go(func() {
 		for {
 			select {
-			case frame := <-acks:
-				c.write(t, frame)
+			case <-acks.ready:
 			case <-ctx.Done():
 				return
+			}
+			for _, frame := range acks.take() {
+				if ctx.Err() != nil {
+					return
+				}
+				c.write(t, frame)
 			}
 		}
 	})
@@ -700,11 +707,36 @@ func (c *Channel) ack(m *message.Message) {
 	if err != nil {
 		return
 	}
-	select {
-	case c.acks <- frame:
-	default:
-		// Dropped, the agent retransmits the message and gets another one.
+	c.acks.add(frame)
+}
+
+// ackQueue holds acknowledgements until they are written. The agent resends
+// only one message at a time, so dropping many of them would stall the session.
+type ackQueue struct {
+	ready chan struct{} // has a value if there may be frames
+
+	mu     sync.Mutex
+	frames [][]byte
+}
+
+func (q *ackQueue) add(frame []byte) {
+	q.mu.Lock()
+	if len(q.frames) < maxAcks { // otherwise the agent resends the message
+		q.frames = append(q.frames, frame)
 	}
+	q.mu.Unlock()
+	select {
+	case q.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (q *ackQueue) take() [][]byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	frames := q.frames
+	q.frames = nil
+	return frames
 }
 
 // process handles a stream data message that is in sequence.

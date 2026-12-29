@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,7 +165,7 @@ func TestSlowConsumer(t *testing.T) {
 			}
 			return "done"
 		}
-	}, datachannel.Config{PingInterval: 50 * time.Millisecond})
+	}, datachannel.Config{PingInterval: 200 * time.Millisecond})
 	time.Sleep(500 * time.Millisecond)
 	total := 0
 	for {
@@ -198,6 +199,47 @@ func (t *stallingTransport) Write(ctx context.Context, b []byte) error {
 	default:
 	}
 	return t.Transport.Write(ctx, b)
+}
+
+func TestSlowAcknowledgements(t *testing.T) {
+	t.Parallel()
+	const n = 3000 // several times the receive window
+	stall, release := make(chan struct{}), make(chan struct{})
+	var acks atomic.Int64
+	_, ch := openWrapped(t, func(s *fakessm.Server) {
+		s.ToAgent = func(b []byte) [][]byte {
+			var m message.Message
+			if m.UnmarshalBinary(b) == nil && m.Type == message.Acknowledge {
+				acks.Add(1)
+			}
+			return [][]byte{b}
+		}
+		s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+			<-stall
+			for range n {
+				a.Send(message.Output, []byte("x"))
+			}
+			return "done"
+		}
+	}, datachannel.Config{}, func(t datachannel.Transport) datachannel.Transport {
+		return &stallingTransport{t, stall, release}
+	})
+	close(stall)
+	for total := 0; total < n; {
+		_, b, err := ch.Receive(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += len(b)
+	}
+	close(release)
+	if _, _, err := ch.Receive(t.Context()); err != io.EOF {
+		t.Errorf("Receive = %v", err)
+	}
+	// The agent resends unacknowledged messages one by one, which is slow.
+	if got := acks.Load(); got < n {
+		t.Errorf("%d of %d messages acknowledged", got, n)
+	}
 }
 
 func TestSendContext(t *testing.T) {
