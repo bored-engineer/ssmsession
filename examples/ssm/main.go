@@ -73,7 +73,10 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return pipe(ctx, conn)
+		// OpenSSH is done when it closes the standard input.
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		return pipe(ctx, conn, cancel)
 	}
 	return errors.New("invalid arguments")
 }
@@ -110,12 +113,28 @@ func shell(ctx context.Context, client *ssmsession.Client, target, command strin
 			}
 		}()
 	}
-	return pipe(ctx, sh)
+	err = pipe(ctx, sh, func() {
+		// The remote side is a terminal, which has no end of input.
+		if command == "" {
+			_, _ = io.WriteString(sh, "\rexit\r")
+		} else {
+			_, _ = io.WriteString(sh, "\x04")
+		}
+	})
+	if reason := sh.CloseReason(); reason != "" {
+		err = errors.Join(err, errors.New(reason))
+	}
+	return err
 }
 
 // pipe connects the standard streams to rw until the remote side ends it.
-func pipe(ctx context.Context, rw io.ReadWriteCloser) error {
-	go io.Copy(rw, os.Stdin)
+// inputEnded is called at the end of the standard input.
+func pipe(ctx context.Context, rw io.ReadWriteCloser, inputEnded func()) error {
+	go func() {
+		if _, err := io.Copy(rw, os.Stdin); err == nil {
+			inputEnded()
+		}
+	}()
 	errc := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(os.Stdout, rw)
