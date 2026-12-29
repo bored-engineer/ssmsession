@@ -13,6 +13,7 @@ import (
 
 	"github.com/bored-engineer/ssmsession"
 	"github.com/bored-engineer/ssmsession/internal/fakessm"
+	"github.com/bored-engineer/ssmsession/internal/message"
 )
 
 func forwardWithStall(t *testing.T) (*ssmsession.Forwarder, net.Conn, func(), func()) {
@@ -207,5 +208,133 @@ func TestForwardCloseDeliversAcceptedWrites(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+func TestForwardBasicIsolatesRetransmissions(t *testing.T) {
+	addr := echoServer(t)
+	var release atomic.Bool
+	held := make(chan struct{})
+	var once sync.Once
+	srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.AgentVersion = "3.0.196.0"
+		s.Handler = fakessm.Basic(addr, false)
+		s.ToClient = func(b []byte) [][]byte {
+			var m message.Message
+			if m.UnmarshalBinary(b) == nil && m.PayloadType == message.Output && !release.Load() {
+				once.Do(func() { close(held) })
+				return nil
+			}
+			return [][]byte{b}
+		}
+	})
+	params := map[string][]string{"option": {"original"}}
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80, Parameters: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	params["option"][0] = "changed"
+	first, err := f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(first, "previous"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-held:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	release.Store(true)
+	_ = second.SetDeadline(time.Now().Add(3 * time.Second))
+	checkEcho(t, second, 16)
+	defer srv.Lock()()
+	if len(srv.Started) != 3 || srv.Started[2].Parameters["option"][0] != "original" {
+		t.Errorf("expected protocol negotiation and two independent sessions with the original parameters")
+	}
+}
+
+func TestForwardPreservesUnreadResponseAfterWriteFailure(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.CopyN(io.Discard, conn, 1)
+		_, _ = io.WriteString(conn, "last reply")
+	}()
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.Handler = fakessm.Mux(l.Addr().String())
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	conn, err := f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the reply buffered while waiting for the remote FIN to reach
+	// the background writer. The first write may only reach the pipe.
+	for err == nil {
+		time.Sleep(10 * time.Millisecond)
+		_, err = conn.Write([]byte("b"))
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("Write = %v", err)
+	}
+	if b, err := io.ReadAll(conn); err != nil || string(b) != "last reply" {
+		t.Errorf("ReadAll = %q, %v", b, err)
+	}
+	if err := f.Close(); !errors.Is(err, io.EOF) {
+		t.Errorf("Close lost the write failure: %v", err)
+	}
+}
+
+func TestForwardConcurrentReadDeadline(t *testing.T) {
+	_, conn, _, _ := forwardWithStall(t)
+	defer conn.Close()
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { _, err := conn.Read(make([]byte, 1)); results <- err }()
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		select {
+		case err := <-results:
+			var ne net.Error
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				t.Errorf("Read = %v, want timeout", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("reader stayed blocked")
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1004,5 +1005,106 @@ func TestForwardInvalid(t *testing.T) {
 	}
 	if _, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 1}); err == nil || !strings.Contains(err.Error(), "does not support") {
 		t.Errorf("Forward = %v", err)
+	}
+}
+
+func TestCloseUnacknowledgedOutput(t *testing.T) {
+	t.Parallel()
+	denied := errors.New("denied")
+	srv, client, ctx := newClient(t, func(s *fakessm.Server) { s.TerminateErr = denied })
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Agent().SetRefuse(true)
+	if _, err := sh.Write([]byte("never accepted")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := sh.Close(); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, denied) {
+			t.Errorf("Close = %v, want both flush timeout and termination error", err)
+		}
+	}
+	if terminated(srv) != 1 {
+		t.Error("expected one termination attempt")
+	}
+}
+
+func TestCommandLostChannelClosed(t *testing.T) {
+	t.Parallel()
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		command("EXIT_CODE: 3")(s)
+		s.ToClient = func(b []byte) [][]byte {
+			var m message.Message
+			if m.UnmarshalBinary(b) == nil && m.Type == message.ChannelClosed {
+				return nil
+			}
+			return [][]byte{b}
+		}
+	})
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := client.Command(target, "x").Output(ctx)
+	var exit *ssmsession.ExitError
+	if ctx.Err() != nil || !errors.As(err, &exit) || exit.Code != 3 || string(out) != "out" || string(exit.Stderr) != "err" {
+		t.Errorf("Output = %q, %v (context %v)", out, err, ctx.Err())
+	}
+}
+
+func TestInvalidSessionInputs(t *testing.T) {
+	srv, client, ctx := newClient(t, nil)
+	for _, port := range []int{-1, 65536} {
+		if _, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target, Port: port}); err == nil {
+			t.Errorf("accepted port %d", port)
+		}
+	}
+	if _, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Cols: -1, Rows: 24}); err == nil {
+		t.Error("accepted negative width")
+	}
+	if len(srv.Started) != 0 {
+		t.Fatal("started sessions with invalid arguments")
+	}
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Close()
+	if err := sh.Resize(ctx, 80, -1); err == nil {
+		t.Error("accepted negative height")
+	}
+}
+
+func TestForwardMalformedProperties(t *testing.T) {
+	srv, client, ctx := newClient(t, port(map[string]int{"type": 1}))
+	_, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	var invalid *json.UnmarshalTypeError
+	if !errors.As(err, &invalid) || terminated(srv) != 1 {
+		t.Errorf("Forward = %v, terminations = %d", err, terminated(srv))
+	}
+}
+
+func TestVerifyExpiredToken(t *testing.T) {
+	t.Parallel()
+	srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+		s.OnResume = func() {
+			defer s.Lock()()
+			s.ResumeExpired = true
+		}
+	})
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Close()
+	// A retransmitted handshake would make the resumed connection active.
+	srv.Agent().Drain()
+	srv.Agent().Disconnect()
+	select {
+	case <-sh.Done():
+		if !errors.Is(sh.Err(), ssmsession.ErrEnded) {
+			t.Errorf("Err = %v", sh.Err())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("verification ignored expired token")
 	}
 }

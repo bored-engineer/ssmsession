@@ -143,7 +143,7 @@ func (m *Message) UnmarshalBinary(b []byte) error {
 	if hl < offPayloadLength || hl+4 > uint64(len(b)) {
 		return ErrHeader
 	}
-	length := uint64(binary.BigEndian.Uint32(b[offPayloadLength:]))
+	length := uint64(binary.BigEndian.Uint32(b[hl:]))
 	payload := b[hl+4:]
 	if uint64(len(payload)) < length {
 		return ErrTruncated

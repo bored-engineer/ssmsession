@@ -94,7 +94,11 @@ Windows and macOS nodes outside of EC2.
 - Port forwarding has no half-close. The agent closes the destination once the client stops sending.
 - The agent does not say which connection it failed to establish, so `ErrConnectionRefused` may be attributed to
   another connection opened at the same time.
-- Agents up to 3.0.196.0 end a port forwarding session if the destination refuses a connection.
+- Agents up to 3.0.196.0 support one forwarded connection at a time. After an initial session to check the
+  protocol, each `Dial` starts a fresh SSM session so delayed output cannot reach the next connection.
+  `Forwarder.ID()` identifies the initial session. Newer agents multiplex connections over one session.
+- Check the error from `Close` when delivery matters. It reports unacknowledged writes and termination errors.
+  A stream ending with a known gap in its output reports an error matching `io.ErrUnexpectedEOF`.
 - In ECS tasks, the agent disappears without a message if the destination of an SSH session refuses the connection. The
   client only gives up after about a minute, so set a read deadline on the connection.
 - On Windows, sessions started at the same time on one node may fail with "The user name or password is incorrect",

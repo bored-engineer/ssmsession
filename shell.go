@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"math"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -50,6 +52,9 @@ type Shell struct {
 
 // Shell starts an interactive session.
 func (c *Client) Shell(ctx context.Context, in *ShellInput) (*Shell, error) {
+	if (in.Cols != 0 || in.Rows != 0) && !validSize(in.Cols, in.Rows) {
+		return nil, fmt.Errorf("ssmsession: invalid terminal size %dx%d", in.Cols, in.Rows)
+	}
 	params, document := maps.Clone(in.Parameters), in.DocumentName
 	if in.Command != "" {
 		if document == "" {
@@ -84,8 +89,15 @@ func (s *Shell) Write(p []byte) (int, error) {
 	return n, s.closeError(err)
 }
 
+func validSize(cols, rows int) bool {
+	return cols > 0 && rows > 0 && uint64(cols) <= math.MaxUint32 && uint64(rows) <= math.MaxUint32
+}
+
 // Resize sets the size of the remote terminal.
 func (s *Shell) Resize(ctx context.Context, cols, rows int) error {
+	if !validSize(cols, rows) {
+		return fmt.Errorf("ssmsession: invalid terminal size %dx%d", cols, rows)
+	}
 	b, err := json.Marshal(message.SizeData{Cols: uint32(cols), Rows: uint32(rows)})
 	if err != nil {
 		return err

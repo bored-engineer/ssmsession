@@ -2,6 +2,8 @@ package ssmsession
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -55,6 +57,9 @@ func (c *Client) DialSSH(ctx context.Context, in *SSHInput) (*Conn, error) {
 	if port == 0 {
 		port = 22
 	}
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("ssmsession: invalid port %d", port)
+	}
 	if document == "" {
 		document = documentSSH
 	}
@@ -72,6 +77,7 @@ type Conn struct {
 	*session
 	reader, writer net.Conn // separate pipes preserve unread output after writes fail
 	addr           Addr
+	writeErr       error         // valid once sent is closed
 	sent           chan struct{} // closed once writes were handed to the session
 	once           sync.Once
 	err            error
@@ -88,7 +94,11 @@ func newStreamConn(s *session, addr Addr) *Conn {
 	go func() {
 		defer close(c.sent)
 		defer input.Close()
-		_, _ = io.Copy(onlyWriter{s.ch}, input)
+		_, c.writeErr = io.Copy(onlyWriter{s.ch}, input)
+		if c.writeErr == io.ErrClosedPipe {
+			// The session ended while the copy was waiting for another write.
+			c.writeErr = nil
+		}
 	}()
 	go func() {
 		defer output.Close()
@@ -156,10 +166,11 @@ func (c *Conn) Close() error {
 		defer cancel()
 		select {
 		case <-c.sent:
-		case <-c.Done():
+			c.err = c.writeErr
 		case <-ctx.Done():
+			c.err = fmt.Errorf("ssmsession: sending pending data: %w", ctx.Err())
 		}
-		c.err = c.session.Close()
+		c.err = errors.Join(c.err, c.session.Close())
 	})
 	return c.err
 }

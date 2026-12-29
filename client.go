@@ -202,8 +202,7 @@ func (s *session) closeError(err error) error {
 func (s *session) CloseReason() string { return s.ch.CloseReason() }
 
 // Close delivers pending data, terminates the session and releases its
-// resources. It returns an error if the session could not be terminated, for
-// example because ssm:TerminateSession is denied.
+// resources. It reports unconfirmed data delivery and termination failures.
 func (s *session) Close() error {
 	s.closeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
@@ -214,12 +213,19 @@ func (s *session) Close() error {
 				_ = s.ch.SendFlag(ctx, message.TerminateSession)
 			}
 			flushCtx, cancel := context.WithTimeout(ctx, closeTimeout/2)
-			_ = s.ch.Flush(flushCtx)
+			s.closeErr = s.ch.Flush(flushCtx)
 			cancel()
+		} else {
+			s.closeErr = s.ch.Err()
+		}
+		if !s.ch.PendingOutput() {
+			s.closeErr = nil
+		} else if s.closeErr != nil {
+			s.closeErr = fmt.Errorf("ssmsession: unacknowledged output: %w", s.closeErr)
 		}
 		// A session that was ended by the remote side needs no termination.
 		if s.ch.Err() != io.EOF {
-			s.closeErr = s.terminate(ctx)
+			s.closeErr = errors.Join(s.closeErr, s.terminate(ctx))
 		}
 		_ = s.ch.Close()
 	})
@@ -293,9 +299,6 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 			return nil, err
 		}
 		c.token = aws.ToString(out.TokenValue)
-		if c.token == "" {
-			return nil, datachannel.Permanent(errors.New("the session has expired"))
-		}
 		c.url = cmp.Or(aws.ToString(out.StreamUrl), c.url)
 	}
 	cfg := datachannel.WebsocketConfig{
@@ -317,6 +320,9 @@ func (c *connector) resume(ctx context.Context) (*ssm.ResumeSessionOutput, error
 		return nil, datachannel.Permanent(ErrEnded)
 	} else if err != nil {
 		return nil, fmt.Errorf("resuming session: %w", err)
+	}
+	if aws.ToString(out.TokenValue) == "" {
+		return nil, datachannel.Permanent(fmt.Errorf("%w: the session has expired", ErrEnded))
 	}
 	return out, nil
 }

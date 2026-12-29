@@ -8,11 +8,13 @@ import (
 	"io"
 	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/bored-engineer/ssmsession/internal/message"
 	"github.com/xtaci/smux"
 )
@@ -39,19 +41,16 @@ type ForwardInput struct {
 	Reason string
 }
 
-// Forwarder opens connections to a single destination through one session.
-//
-// Agents from 2.3.714.0 to 3.0.196.0 only support one connection at a time. With
-// these, Dial blocks until the previous connection is closed, and the session
-// ends if the destination refuses a connection. [ErrConnectionRefused] is then
-// only reported if the destination refused connections from the start.
+// Forwarder opens connections to a single destination. Multiplexing agents
+// share a session. Agents from 2.3.714.0 to 3.0.196.0 use a fresh session
+// per Dial and block until the previous connection is closed. For these agents
+// ID and Handshake describe the initial protocol negotiation session.
 type Forwarder struct {
 	*session
-	addr Addr
-	impl interface {
-		dial(ctx context.Context) (net.Conn, error)
-		close()
-	}
+	mux   *muxForwarder
+	basic *basicForwarder
+	once  sync.Once
+	err   error
 }
 
 // Forward starts a port forwarding session. It needs agent 2.3.714.0 or later,
@@ -71,42 +70,102 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 	} else if document == "" {
 		document = documentPort
 	}
-	s, err := c.start(ctx, startInput(in.Target, document, in.Reason, params), message.Port)
+	// Legacy forwarders retain the request for later Dial calls.
+	for k, v := range params {
+		params[k] = slices.Clone(v)
+	}
+	input := startInput(in.Target, document, in.Reason, params)
+	s, err := c.startForward(ctx, input)
 	if err != nil {
 		return nil, err
 	}
-	f := &Forwarder{session: s, addr: Addr{in.Target, in.Host, in.Port}}
+	f := &Forwarder{session: s}
+	addr := Addr{in.Target, in.Host, in.Port}
+	if s.agentNewerThan(versionMux) {
+		f.mux, err = newMuxForwarder(s, addr)
+		if err != nil {
+			return nil, errors.Join(err, s.Close())
+		}
+	} else {
+		// The agent has already connected. The destination may time out before
+		// Dial, so discard this connection and its entire output stream.
+		if err := s.Close(); err != nil {
+			return nil, err
+		}
+		f.basic = newBasicForwarder(c, addr, input)
+	}
+	return f, nil
+}
 
+func (c *Client) startForward(ctx context.Context, input *ssm.StartSessionInput) (*session, error) {
+	s, err := c.start(ctx, input, message.Port)
+	if err != nil {
+		return nil, err
+	}
 	// Properties are controlled by the node: they only select the protocol.
 	var props struct {
 		Type string `json:"type"`
 	}
-	_ = json.Unmarshal(s.ch.Handshake().Properties, &props)
+	err = json.Unmarshal(s.ch.Handshake().Properties, &props)
 	switch {
+	case err != nil:
+		err = fmt.Errorf("ssmsession: invalid port forwarding properties: %w", err)
 	case props.Type != "LocalPortForwarding":
-		err = fmt.Errorf("ssmsession: document %q does not support port forwarding", document)
+		err = fmt.Errorf("ssmsession: document %q does not support port forwarding", *input.DocumentName)
 	case !s.agentNewerThan(versionDisconnectFlag):
-		// Any connection but the first would hang.
 		err = fmt.Errorf("ssmsession: port forwarding needs agent 2.3.714.0 or later, not %q", s.Handshake().AgentVersion)
-	case s.agentNewerThan(versionMux):
-		f.impl, err = newMuxForwarder(s, f.addr)
-	default:
-		f.impl = newBasicForwarder(s, f.addr)
 	}
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
-	return f, nil
+	return s, nil
+}
+
+// Done is closed when the forwarder stops accepting connections.
+func (f *Forwarder) Done() <-chan struct{} {
+	if f.basic != nil {
+		return f.basic.ctx.Done()
+	}
+	return f.session.Done()
+}
+
+// Err reports why the forwarder stopped accepting connections.
+func (f *Forwarder) Err() error {
+	if f.basic != nil {
+		if f.basic.ctx.Err() != nil {
+			return net.ErrClosed
+		}
+		return nil
+	}
+	return f.session.Err()
+}
+
+// CloseReason returns the remote closure message for a shared session.
+func (f *Forwarder) CloseReason() string {
+	if f.basic != nil {
+		return ""
+	}
+	return f.session.CloseReason()
+}
+
+func (f *Forwarder) closedError() error {
+	if f.basic != nil {
+		return net.ErrClosed
+	}
+	return f.session.closedError()
 }
 
 // Dial opens a connection to the destination. The agent connects
 // asynchronously, a failure is reported as [ErrConnectionRefused] by the first
 // Read of the connection.
 func (f *Forwarder) Dial(ctx context.Context) (net.Conn, error) {
+	if f.basic != nil {
+		return f.basic.dial(ctx)
+	}
 	if f.Err() != nil {
 		return nil, f.closedError()
 	}
-	conn, err := f.impl.dial(ctx)
+	conn, err := f.mux.dial(ctx)
 	if err != nil && f.Err() != nil {
 		return nil, f.closedError()
 	}
@@ -183,10 +242,17 @@ func proxy(ctx context.Context, local, remote net.Conn) error {
 	return err
 }
 
-// Close closes all connections and terminates the session.
+// Close closes all connections and terminates their sessions. It reports
+// pending write failures even for connections the caller already closed.
 func (f *Forwarder) Close() error {
-	f.impl.close()
-	return f.session.Close()
+	f.once.Do(func() {
+		if f.basic != nil {
+			f.err = f.basic.close()
+		} else {
+			f.err = errors.Join(f.mux.close(), f.session.Close())
+		}
+	})
+	return f.err
 }
 
 // muxForwarder carries many connections with the smux protocol.
@@ -197,8 +263,9 @@ type muxForwarder struct {
 	closed  atomic.Bool
 	refused atomic.Int64 // number of ConnectToPortError flags
 
-	mu    sync.Mutex
-	conns map[*muxConn]struct{} // writers that may still have pending data
+	mu       sync.Mutex
+	conns    map[*muxConn]struct{}
+	writeErr error // first failure delivering accepted writes
 }
 
 func newMuxForwarder(s *session, addr Addr) (*muxForwarder, error) {
@@ -259,7 +326,7 @@ func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
 	}
 }
 
-func (f *muxForwarder) close() {
+func (f *muxForwarder) close() error {
 	f.mu.Lock()
 	f.closed.Store(true)
 	conns := make([]*muxConn, 0, len(f.conns))
@@ -276,11 +343,15 @@ func (f *muxForwarder) close() {
 	for _, c := range conns {
 		select {
 		case <-c.sent:
-		case <-f.s.Done():
 		case <-ctx.Done():
+			_ = f.mux.Close()
+			return fmt.Errorf("ssmsession: sending pending data: %w", ctx.Err())
 		}
 	}
 	_ = f.mux.Close()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.writeErr
 }
 
 // muxTransport adapts a session to the byte stream used by smux.
@@ -300,6 +371,8 @@ type muxConn struct {
 	read     atomic.Bool
 	closed   atomic.Bool
 	writer   net.Conn
+	closing  chan struct{}
+	readMu   sync.Mutex
 	sent     chan struct{}
 	mu       sync.Mutex
 	writeErr error
@@ -307,7 +380,7 @@ type muxConn struct {
 
 func newMuxConn(f *muxForwarder, stream *smux.Stream, refused int64) *muxConn {
 	writer, input := net.Pipe()
-	c := &muxConn{Stream: stream, f: f, refused: refused, writer: writer, sent: make(chan struct{})}
+	c := &muxConn{Stream: stream, f: f, refused: refused, writer: writer, closing: make(chan struct{}), sent: make(chan struct{})}
 	go func() {
 		// The pipe owns the write deadlines, including changes during a Write.
 		// io.Copy owns its buffer, so a timed-out caller may reuse its input.
@@ -316,10 +389,16 @@ func newMuxConn(f *muxForwarder, stream *smux.Stream, refused int64) *muxConn {
 		c.writeErr = err
 		c.mu.Unlock()
 		_ = input.Close()
-		close(c.sent)
+		// A remote FIN stops writes, but stream.Close also discards unread
+		// responses. Only the local caller can release the read side.
+		<-c.closing
 		f.mu.Lock()
+		if err != nil && f.writeErr == nil {
+			f.writeErr = fmt.Errorf("ssmsession: forwarding data: %w", err)
+		}
 		delete(f.conns, c)
 		f.mu.Unlock()
+		close(c.sent)
 		// FIN must follow accepted data. It may block while the channel is
 		// stalled, so it is sent here instead of blocking the caller's Close.
 		_ = stream.Close()
@@ -328,6 +407,10 @@ func newMuxConn(f *muxForwarder, stream *smux.Stream, refused int64) *muxConn {
 }
 
 func (c *muxConn) Read(p []byte) (int, error) {
+	// A deadline change wakes only one smux reader. Queued readers will
+	// observe the updated deadline when they enter Stream.Read.
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	if c.closed.Load() || c.f.closed.Load() {
 		return 0, net.ErrClosed
 	}
@@ -378,8 +461,10 @@ func (c *muxConn) Close() error {
 	}
 	// Wake readers independently of the FIN, which may be queued behind data.
 	_ = c.Stream.SetReadDeadline(time.Now())
+	err := c.writeErr
 	c.mu.Unlock()
-	return c.writer.Close()
+	close(c.closing)
+	return errors.Join(err, c.writer.Close())
 }
 
 func (c *muxConn) SetReadDeadline(t time.Time) error {
@@ -406,149 +491,96 @@ func (c *muxConn) WriteTo(w io.Writer) (int64, error) { return io.Copy(w, onlyRe
 func (c *muxConn) LocalAddr() net.Addr  { return Addr{} }
 func (c *muxConn) RemoteAddr() net.Addr { return c.f.addr }
 
-// basicForwarder carries one connection at a time, for agents without mux
-// support. The agent reconnects to the destination when it receives the first
-// data after a DisconnectToPort flag, for which an empty payload is sufficient.
-// It does not report when the destination closes a connection.
+// The basic protocol has no stream IDs. The agent can retransmit output
+// after acknowledging DisconnectToPort, so never reuse a data channel.
 type basicForwarder struct {
-	s    *session
-	addr Addr
-	slot chan struct{} // held by the open connection
-
-	mu  sync.Mutex
-	cur net.Conn // inner end of the current connection
-	eof bool     // set once receive has returned
-
-	closed atomic.Bool
+	client *Client
+	addr   Addr
+	input  *ssm.StartSessionInput
+	ctx    context.Context
+	cancel context.CancelFunc
+	slot   chan struct{} // held from session start through connection cleanup
+	err    error         // protected by slot
 }
 
-func newBasicForwarder(s *session, addr Addr) *basicForwarder {
-	f := &basicForwarder{s: s, addr: addr, slot: make(chan struct{}, 1)}
-	go f.receive()
-	// The agent has already connected. Until the first Dial that connection may
-	// time out, or its data arrive without a reader, so do not use it.
-	f.slot <- struct{}{}
-	go f.disconnect()
-	return f
-}
-
-// disconnect closes the agent's connection and releases the slot.
-func (f *basicForwarder) disconnect() {
-	// The acknowledgement implies that the agent closed its connection, so data
-	// of this connection can't be mistaken for that of the next.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	if f.s.ch.SendFlag(ctx, message.DisconnectToPort) == nil {
-		_ = f.s.ch.Flush(ctx)
-	}
-	<-f.slot
-}
-
-func (f *basicForwarder) receive() {
-	buf := make([]byte, 4096)
-	r := payloadReader{s: f.s}
-	for {
-		n, err := r.Read(buf)
-		f.mu.Lock()
-		cur := f.cur
-		f.eof = err != nil
-		f.mu.Unlock()
-		if err != nil {
-			if cur != nil {
-				_ = cur.Close()
-			}
-			return
-		}
-		// Data for a connection that is already closed is dropped.
-		if cur != nil {
-			_, _ = cur.Write(buf[:n])
-		}
-	}
+func newBasicForwarder(client *Client, addr Addr, input *ssm.StartSessionInput) *basicForwarder {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &basicForwarder{client: client, addr: addr, input: input, ctx: ctx, cancel: cancel, slot: make(chan struct{}, 1)}
 }
 
 func (f *basicForwarder) dial(ctx context.Context) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case f.slot <- struct{}{}:
-	case <-f.s.Done():
-		return nil, f.s.closedError()
+	case <-f.ctx.Done():
+		return nil, net.ErrClosed
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	outer, inner := net.Pipe()
-	f.mu.Lock()
-	f.cur = inner
-	eof := f.eof
-	f.mu.Unlock()
-	c := &basicConn{Conn: outer, f: f}
-	go func() {
-		_, _ = io.Copy(onlyWriter{f.s.ch}, inner)
-		_ = inner.Close()
-		f.mu.Lock()
-		f.cur = nil
-		f.mu.Unlock()
-		f.disconnect()
-	}()
-	if eof {
-		_ = c.Close()
-		return nil, f.s.closedError()
+	if f.ctx.Err() != nil {
+		<-f.slot
+		return nil, net.ErrClosed
 	}
-	// Connect now, the destination may be the first to send.
-	if err := f.s.ch.Send(ctx, message.Output, nil); err != nil {
-		_ = c.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(f.ctx, cancel)
+	defer stop()
+	s, err := f.client.startForward(ctx, f.input)
+	if err != nil {
+		<-f.slot
+		if f.ctx.Err() != nil {
+			return nil, net.ErrClosed
+		}
 		return nil, err
 	}
+	switch {
+	case f.ctx.Err() != nil:
+		err = net.ErrClosed
+	case ctx.Err() != nil:
+		err = ctx.Err()
+	case s.agentNewerThan(versionMux):
+		err = errors.New("ssmsession: agent now supports multiplexing, restart forwarding")
+	}
+	if err != nil {
+		defer func() { <-f.slot }()
+		return nil, errors.Join(err, s.Close())
+	}
+	c := &basicConn{Conn: newStreamConn(s, f.addr), f: f}
+	// Register before publishing c. If Close already started, AfterFunc
+	// runs immediately and releases the slot after terminating the session.
+	c.stop = context.AfterFunc(f.ctx, c.close)
 	return c, nil
 }
 
-func (f *basicForwarder) close() {
-	f.closed.Store(true)
-	f.mu.Lock()
-	if f.cur != nil {
-		_ = f.cur.Close()
-	}
-	f.mu.Unlock()
-	// Wait until the data of the last connection was delivered.
-	select {
-	case f.slot <- struct{}{}:
-	case <-f.s.Done():
-	case <-time.After(closeTimeout):
-	}
+func (f *basicForwarder) close() error {
+	f.cancel()
+	f.slot <- struct{}{}
+	defer func() { <-f.slot }()
+	return f.err
 }
 
 type basicConn struct {
-	net.Conn
-	f      *basicForwarder
-	closed atomic.Bool
+	*Conn
+	f    *basicForwarder
+	stop func() bool
+	once sync.Once
+	err  error
 }
 
-func (c *basicConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	return n, c.error(err)
-}
-
-func (c *basicConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	return n, c.error(err)
-}
-
-func (c *basicConn) error(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case c.closed.Load() || c.f.closed.Load():
-		return net.ErrClosed
-	case (err == io.EOF || err == io.ErrClosedPipe) && c.f.s.Err() != nil:
-		return c.f.s.closedError()
-	}
-	return err
+func (c *basicConn) close() {
+	c.once.Do(func() {
+		c.err = c.Conn.Close()
+		if c.f.err == nil {
+			c.f.err = c.err
+		}
+		<-c.f.slot
+	})
 }
 
 func (c *basicConn) Close() error {
-	if c.closed.Swap(true) {
-		return net.ErrClosed
-	}
-	return c.Conn.Close()
+	c.stop()
+	c.close()
+	return c.err
 }
-
-func (c *basicConn) LocalAddr() net.Addr  { return Addr{} }
-func (c *basicConn) RemoteAddr() net.Addr { return c.f.addr }

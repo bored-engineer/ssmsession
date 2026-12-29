@@ -9,6 +9,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bored-engineer/ssmsession/internal/message"
 )
@@ -91,16 +92,16 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 		err = errors.Join(err, s.Close())
 	}()
 
-	exited, code := false, 0
 	for {
 		typ, data, err := s.ch.Receive(ctx)
-		if !exited && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err == io.EOF || err != nil && exited {
-			// The exit status follows all output, so nothing is missing even if
-			// the connection was lost before the end of the session.
-			break
+		if err == io.EOF {
+			if c.MergeOutput {
+				return nil
+			}
+			return fmt.Errorf("%w: %w", ErrNoExitStatus, s.closedError())
 		} else if err != nil {
 			return err
 		}
@@ -111,10 +112,21 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 		case message.StdErr:
 			w = c.Stderr
 		case message.ExitCode:
-			if code, err = parseExitCode(data); err != nil {
+			code, err := parseExitCode(data)
+			if err != nil {
 				return err
 			}
-			exited = true
+			// Exit status follows all output. Give the agent a chance to finish
+			// normally, but don't wait indefinitely for a lost channel_closed.
+			select {
+			case <-s.Done():
+			case <-ctx.Done():
+			case <-time.After(250 * time.Millisecond):
+			}
+			if code != 0 {
+				return &ExitError{Code: code}
+			}
+			return nil
 		}
 		if w != nil {
 			if _, err := w.Write(data); err != nil {
@@ -122,13 +134,6 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 			}
 		}
 	}
-	switch {
-	case exited && code != 0:
-		return &ExitError{Code: code}
-	case !exited && !c.MergeOutput:
-		return fmt.Errorf("%w: %w", ErrNoExitStatus, s.closedError())
-	}
-	return nil
 }
 
 // Output runs the command and returns its standard output.

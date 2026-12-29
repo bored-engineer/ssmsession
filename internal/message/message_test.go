@@ -126,3 +126,18 @@ func FuzzUnmarshal(f *testing.F) {
 		}
 	})
 }
+
+func TestExtendedHeader(t *testing.T) {
+	want := goldenMessage()
+	b, err := want.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset := message.HeaderSize - 4
+	b = bytes.Join([][]byte{b[:offset], {1, 2, 3, 4}, b[offset:]}, nil)
+	b[3] += 4
+	var got message.Message
+	if err := got.UnmarshalBinary(b); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("extended header = %+v, %v", got, err)
+	}
+}

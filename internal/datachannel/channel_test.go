@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -504,4 +505,53 @@ func TestDialWebsocketRequiresTLS(t *testing.T) {
 			t.Errorf("DialWebsocket(%q) = %v", url, err)
 		}
 	}
+}
+
+func TestCloseWithSequenceGap(t *testing.T) {
+	_, ch := open(t, func(s *fakessm.Server) {
+		s.SkipHandshake = true
+		s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+			a.Send(message.Output, []byte("start"))
+			a.Drain()
+			// Sequence 1 never arrives before the agent gives up draining.
+			frame, _ := (&message.Message{Type: message.OutputStreamData, SequenceNumber: 2, PayloadType: message.Output, Payload: []byte("end")}).MarshalBinary()
+			a.SendFrame(frame)
+			return "finished"
+		}
+	}, datachannel.Config{})
+	if _, b, err := ch.Receive(t.Context()); err != nil || string(b) != "start" {
+		t.Fatalf("Receive = %q, %v", b, err)
+	}
+	if _, _, err := ch.Receive(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) || ch.CloseReason() != "finished" {
+		t.Errorf("Receive = %v, reason %q", err, ch.CloseReason())
+	}
+}
+
+func TestMalformedFrameDoesNotStopVerification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		frame, err := (&message.Message{Type: message.OutputStreamData, PayloadType: message.Output}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := &greetingTransport{silentTransport: &silentTransport{closed: make(chan struct{})}, greeting: frame}
+		ended := errors.New("ended")
+		ch, err := datachannel.Open(t.Context(), datachannel.Config{
+			Connect: func(ctx context.Context, resume bool) (datachannel.Transport, error) {
+				if !resume {
+					return first, nil
+				}
+				return &greetingTransport{silentTransport: &silentTransport{closed: make(chan struct{})}, greeting: []byte("broken")}, nil
+			},
+			Verify: func(context.Context) error { return datachannel.Permanent(ended) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ch.Close()
+		_ = first.Close()
+		time.Sleep(3 * time.Second)
+		if !errors.Is(ch.Err(), ended) {
+			t.Errorf("Err = %v", ch.Err())
+		}
+	})
 }

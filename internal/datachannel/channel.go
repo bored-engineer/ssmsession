@@ -120,6 +120,7 @@ type payload struct {
 
 type pending struct {
 	seq      int64
+	typ      message.PayloadType
 	frame    []byte
 	first    time.Time // first transmission on the current transport
 	last     time.Time // latest transmission
@@ -135,7 +136,8 @@ type Channel struct {
 
 	recv    chan payload
 	blocked atomic.Bool // the read loop is waiting for Receive
-	// activity changes whenever the read loop makes progress.
+	// Only progress on the ordered stream or pending acknowledgements
+	// establishes that a resumed session is active.
 	activity atomic.Uint64
 
 	ready     chan struct{} // closed once handshake is final
@@ -341,7 +343,7 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 		unlock()
 		return err
 	}
-	c.unacked = append(c.unacked, &pending{seq: c.nextSeq, frame: frame, first: now, last: now})
+	c.unacked = append(c.unacked, &pending{seq: c.nextSeq, typ: typ, frame: frame, first: now, last: now})
 	c.nextSeq++
 	t := c.transport
 	c.mu.Unlock()
@@ -361,6 +363,19 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 	case <-ctx.Done():
 	}
 	return nil
+}
+
+// PendingOutput reports whether delivery of any user data is still unconfirmed.
+// A remote close may legitimately race the ACK for a termination flag.
+func (c *Channel) PendingOutput() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.unacked {
+		if p.typ == message.Output {
+			return true
+		}
+	}
+	return false
 }
 
 // Flush blocks until the agent acknowledged every message sent so far.
@@ -535,7 +550,6 @@ func (c *Channel) serve(t Transport, resumed bool) (received bool, err error) {
 		if err != nil {
 			return received, err
 		}
-		c.activity.Add(1)
 		var m message.Message
 		if err := m.UnmarshalBinary(b); err != nil {
 			c.cfg.Logger.Warn("dropping malformed message", "error", err)
@@ -653,7 +667,11 @@ func (c *Channel) handle(m *message.Message) error {
 		if err := json.Unmarshal(m.Payload, &closed); err != nil {
 			c.cfg.Logger.Warn("malformed channel_closed message", "error", err)
 		}
-		c.finish(io.EOF, closed.Output)
+		end := io.EOF
+		if len(c.reorder) != 0 {
+			end = fmt.Errorf("datachannel: missing sequence %d with %d later messages buffered: %w", c.expected, len(c.reorder), io.ErrUnexpectedEOF)
+		}
+		c.finish(end, closed.Output)
 	case message.StartPublication, message.PausePublication:
 		// The official plugin ignores these too: retransmission covers
 		// messages sent while the agent is away.
@@ -670,6 +688,7 @@ func (c *Channel) handleAck(seq int64) {
 		if p.seq != seq {
 			continue
 		}
+		c.activity.Add(1)
 		// The round trip of a retransmitted message is ambiguous.
 		if p.attempts == 0 {
 			c.rto.sample(time.Since(p.last))
@@ -694,6 +713,7 @@ func (c *Channel) handleOutput(m *message.Message) error {
 		c.ack(m)
 		return nil
 	}
+	c.activity.Add(1)
 	c.ack(m)
 	for ok := true; ok; m, ok = c.reorder[c.expected] {
 		delete(c.reorder, m.SequenceNumber)
