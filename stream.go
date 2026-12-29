@@ -70,11 +70,11 @@ func (c *Client) DialSSH(ctx context.Context, in *SSHInput) (*Conn, error) {
 // session.
 type Conn struct {
 	*session
-	pipe net.Conn // provides the deadline support
-	addr Addr
-	sent chan struct{} // closed once writes were handed to the session
-	once sync.Once
-	err  error
+	reader, writer net.Conn // separate pipes preserve unread output after writes fail
+	addr           Addr
+	sent           chan struct{} // closed once writes were handed to the session
+	once           sync.Once
+	err            error
 
 	closed atomic.Bool
 }
@@ -82,16 +82,25 @@ type Conn struct {
 var _ net.Conn = (*Conn)(nil)
 
 func newStreamConn(s *session, addr Addr) *Conn {
-	outer, inner := net.Pipe()
-	c := &Conn{session: s, pipe: outer, addr: addr, sent: make(chan struct{})}
+	reader, output := net.Pipe()
+	writer, input := net.Pipe()
+	c := &Conn{session: s, reader: reader, writer: writer, addr: addr, sent: make(chan struct{})}
 	go func() {
 		defer close(c.sent)
-		_, _ = io.Copy(onlyWriter{s.ch}, inner)
+		defer input.Close()
+		_, _ = io.Copy(onlyWriter{s.ch}, input)
 	}()
 	go func() {
-		_, _ = io.Copy(inner, onlyReader{&payloadReader{s: s}})
-		// Unblocks both directions.
-		_ = inner.Close()
+		defer output.Close()
+		_, _ = io.Copy(output, onlyReader{&payloadReader{s: s}})
+	}()
+	go func() {
+		select {
+		case <-s.Done():
+			// The output copy may still be waiting for the caller to read.
+			_ = input.Close()
+		case <-c.sent:
+		}
 	}()
 	return c
 }
@@ -104,7 +113,7 @@ type (
 
 // Read implements [net.Conn].
 func (c *Conn) Read(p []byte) (int, error) {
-	n, err := c.pipe.Read(p)
+	n, err := c.reader.Read(p)
 	switch {
 	case err != nil && c.closed.Load():
 		err = net.ErrClosed
@@ -116,7 +125,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 
 // Write implements [net.Conn].
 func (c *Conn) Write(p []byte) (int, error) {
-	n, err := c.pipe.Write(p)
+	n, err := c.writer.Write(p)
 	switch {
 	case err != nil && c.closed.Load():
 		err = net.ErrClosed
@@ -138,7 +147,8 @@ func (c *Conn) eofError() error {
 func (c *Conn) Close() error {
 	c.once.Do(func() {
 		c.closed.Store(true)
-		_ = c.pipe.Close()
+		_ = c.reader.Close()
+		_ = c.writer.Close()
 		// Writes to a pipe return once they are read, wait for the last one to
 		// be sent. This can't block for long as the session is closed if the
 		// agent doesn't respond.
@@ -161,10 +171,15 @@ func (c *Conn) LocalAddr() net.Addr { return Addr{} }
 func (c *Conn) RemoteAddr() net.Addr { return c.addr }
 
 // SetDeadline implements [net.Conn].
-func (c *Conn) SetDeadline(t time.Time) error { return c.pipe.SetDeadline(t) }
+func (c *Conn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
 
 // SetReadDeadline implements [net.Conn].
-func (c *Conn) SetReadDeadline(t time.Time) error { return c.pipe.SetReadDeadline(t) }
+func (c *Conn) SetReadDeadline(t time.Time) error { return c.reader.SetReadDeadline(t) }
 
 // SetWriteDeadline implements [net.Conn].
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.pipe.SetWriteDeadline(t) }
+func (c *Conn) SetWriteDeadline(t time.Time) error { return c.writer.SetWriteDeadline(t) }

@@ -420,19 +420,36 @@ func (c *Channel) run() {
 		attempt   int
 		downSince = time.Now()
 		resume    bool
+		err       error
 	)
 	for {
+		if c.Err() != nil {
+			return
+		}
+		remaining := time.Until(downSince.Add(c.cfg.ReconnectTimeout))
+		if remaining <= 0 {
+			if err == nil {
+				err = context.DeadlineExceeded
+			}
+			c.finish(fmt.Errorf("datachannel: giving up after %d connection attempts: %w", attempt, err), "")
+			return
+		}
+		retryCtx, retryCancel := context.WithTimeout(c.ctx, remaining)
 		if attempt > 0 {
 			backoff := min(minBackoff<<min(attempt-1, 10), maxBackoff)
-			if c.sleep(c.ctx, backoff/2+rand.N(backoff/2)) != nil {
-				return
+			if sleepErr := c.sleep(retryCtx, backoff/2+rand.N(backoff/2)); sleepErr != nil {
+				retryCancel()
+				err = errors.Join(err, sleepErr)
+				continue
 			}
 		}
 		attempt++
 
-		ctx, cancel := context.WithTimeout(c.ctx, dialTimeout)
-		t, err := c.cfg.Connect(ctx, resume)
+		ctx, cancel := context.WithTimeout(retryCtx, dialTimeout)
+		var t Transport
+		t, err = c.cfg.Connect(ctx, resume)
 		cancel()
+		retryCancel()
 		if err == nil {
 			connected := time.Now()
 			var received bool
@@ -449,10 +466,6 @@ func (c *Channel) run() {
 		c.cfg.Logger.Debug("data channel disconnected", "error", err, "attempt", attempt)
 		if permanent := (permanentError{}); errors.As(err, &permanent) {
 			c.finish(fmt.Errorf("datachannel: connecting: %w", err), "")
-			return
-		}
-		if time.Since(downSince) > c.cfg.ReconnectTimeout {
-			c.finish(fmt.Errorf("datachannel: giving up after %d connection attempts: %w", attempt, err), "")
 			return
 		}
 	}

@@ -420,6 +420,63 @@ func TestCommand(t *testing.T) {
 	})
 }
 
+type blockingWriter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	close(w.entered)
+	<-w.release
+	return len(p), nil
+}
+
+func TestCommandCancelWhileWriting(t *testing.T) {
+	for _, stream := range []message.PayloadType{message.Output, message.StdErr} {
+		t.Run(fmt.Sprint(stream), func(t *testing.T) {
+			killed := make(chan struct{})
+			srv, client, base := newClient(t, func(s *fakessm.Server) {
+				s.SessionType = message.NonInteractiveCommands
+				s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+					a.Send(stream, []byte("output"))
+					<-ctx.Done()
+					close(killed)
+					return ""
+				}
+			})
+			w := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(w.release) })
+			defer release()
+			ctx, cancel := context.WithCancel(base)
+			defer cancel()
+			cmd := client.Command(target, "long-running")
+			cmd.Stdout, cmd.Stderr = w, w
+			finished := make(chan error, 1)
+			go func() { finished <- cmd.Run(ctx) }()
+			select {
+			case <-w.entered:
+			case err := <-finished:
+				t.Fatalf("Run returned before writing output: %v", err)
+			case <-base.Done():
+				t.Fatal(base.Err())
+			}
+			cancel()
+			select {
+			case <-killed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("cancellation did not terminate the session while output was blocked")
+			}
+			release()
+			if err := <-finished; !errors.Is(err, context.Canceled) {
+				t.Errorf("Run = %v, want context.Canceled", err)
+			}
+			if n := terminated(srv); n != 1 {
+				t.Errorf("terminated %d times, want 1", n)
+			}
+		})
+	}
+}
+
 // echoServer is a TCP server that greets its clients.
 func echoServer(t *testing.T) string {
 	t.Helper()
@@ -492,6 +549,36 @@ func TestDialSSHRefused(t *testing.T) {
 	defer conn.Close()
 	if _, err := conn.Read(make([]byte, 1)); err == nil || !strings.Contains(err.Error(), "Unable to connect to specified port") {
 		t.Errorf("Read = %v", err)
+	}
+}
+
+func TestDialSSHRemoteEndWithUnreadOutput(t *testing.T) {
+	const greeting = "unread greeting"
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(nil)(s)
+		s.Handler = func(_ context.Context, a *fakessm.Agent) string {
+			a.Send(message.Output, []byte(greeting))
+			return ""
+		}
+	})
+	conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case <-conn.Done():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// The deadline bounds a regression that would otherwise block indefinitely.
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Write(make([]byte, 64<<10)); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("Write after remote end = %v, want io.ErrUnexpectedEOF", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if got, err := io.ReadAll(conn); err != nil || string(got) != greeting {
+		t.Errorf("unread output = %q, %v", got, err)
 	}
 }
 

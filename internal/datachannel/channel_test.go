@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"strings"
@@ -400,6 +401,99 @@ func TestOpenGivesUp(t *testing.T) {
 	}
 	if _, err := datachannel.Open(t.Context(), datachannel.Config{}); err == nil {
 		t.Error("Open without Connect succeeded")
+	}
+}
+
+func TestOpenTimeoutBoundsConnectAndBackoff(t *testing.T) {
+	for _, stalled := range []bool{true, false} {
+		t.Run(fmt.Sprint(stalled), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			boom := errors.New("connection failed")
+			calls := 0
+			start := time.Now()
+			_, err := datachannel.Open(ctx, datachannel.Config{
+				ReconnectTimeout: 40 * time.Millisecond,
+				Connect: func(ctx context.Context, _ bool) (datachannel.Transport, error) {
+					calls++
+					if stalled {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return nil, boom
+				},
+			})
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Errorf("40ms reconnect timeout took %v", elapsed)
+			}
+			want := boom
+			if stalled {
+				want = context.DeadlineExceeded
+			}
+			if !errors.Is(err, want) || calls != 1 || ctx.Err() != nil {
+				t.Errorf("Open = %v after %d calls (caller: %v)", err, calls, ctx.Err())
+			}
+		})
+	}
+}
+
+type greetingTransport struct {
+	*silentTransport
+	greeting []byte
+}
+
+func (t *greetingTransport) Read(ctx context.Context) ([]byte, error) {
+	if t.greeting != nil {
+		b := t.greeting
+		t.greeting = nil
+		return b, nil
+	}
+	return t.silentTransport.Read(ctx)
+}
+
+func TestReconnectTimeoutBoundsResumedConnect(t *testing.T) {
+	frame, err := (&message.Message{Type: message.OutputStreamData, PayloadType: message.Output}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &greetingTransport{
+		silentTransport: &silentTransport{closed: make(chan struct{})},
+		greeting:        frame,
+	}
+	resumed := make(chan struct{})
+	ch, err := datachannel.Open(t.Context(), datachannel.Config{
+		ReconnectTimeout: 150 * time.Millisecond,
+		Connect: func(ctx context.Context, resume bool) (datachannel.Transport, error) {
+			if !resume {
+				return transport, nil
+			}
+			close(resumed)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.Close()
+	// A healthy connection outlives the budget; the budget restarts on loss.
+	time.Sleep(200 * time.Millisecond)
+	if err := ch.Err(); err != nil {
+		t.Fatalf("connected channel ended: %v", err)
+	}
+	_ = transport.Close()
+	select {
+	case <-ch.Done():
+		select {
+		case <-resumed:
+		default:
+			t.Error("no resumed connection was attempted")
+		}
+		if !errors.Is(ch.Err(), context.DeadlineExceeded) {
+			t.Errorf("Err = %v, want context.DeadlineExceeded", ch.Err())
+		}
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("resumed connection exceeded the reconnect timeout")
 	}
 }
 

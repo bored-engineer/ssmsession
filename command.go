@@ -70,7 +70,8 @@ func (c *Client) Command(target, command string) *Cmd {
 }
 
 // Run runs the command and waits for it to complete. Cancelling ctx terminates
-// the session, which kills the command. A Cmd may be run several times.
+// the session, which kills the command. Run still waits for any call to
+// Stdout.Write or Stderr.Write to return. A Cmd may be run several times.
 func (c *Cmd) Run(ctx context.Context) (err error) {
 	document := c.DocumentName
 	if document == "" {
@@ -84,11 +85,18 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, s.Close()) }()
+	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	defer func() {
+		stop()
+		err = errors.Join(err, s.Close())
+	}()
 
 	exited, code := false, 0
 	for {
 		typ, data, err := s.ch.Receive(ctx)
+		if !exited && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err == io.EOF || err != nil && exited {
 			// The exit status follows all output, so nothing is missing even if
 			// the connection was lost before the end of the session.
