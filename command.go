@@ -52,8 +52,10 @@ type Cmd struct {
 	Stdout, Stderr io.Writer
 	// MergeOutput requests the agent's legacy mode, in which stderr is sent as
 	// stdout. The exit status is not reported in this mode, so Run returns nil
-	// regardless of it. It is needed for documents that do not support separate
-	// output streams, and for agents older than 3.1.1511.0.
+	// regardless of it, unless the agent gives a reason for ending the session,
+	// such as a failure to run the command. It is needed for documents that do
+	// not support separate output streams, and for agents older than
+	// 3.1.1511.0.
 	MergeOutput bool
 	// DocumentName defaults to AWS-StartNonInteractiveCommand.
 	DocumentName string
@@ -87,9 +89,16 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 		return err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	exited := false
 	defer func() {
 		stop()
-		err = errors.Join(err, s.Close())
+		closeErr := s.Close()
+		if exited && closeErr != nil {
+			// The command is done, so this doesn't change its result.
+			c.client.opts.Logger.Warn("closing session", "session_id", s.id, "error", closeErr)
+			return
+		}
+		err = errors.Join(err, closeErr)
 	}()
 
 	for {
@@ -99,6 +108,9 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 		}
 		if err == io.EOF {
 			if c.MergeOutput {
+				if s.CloseReason() != "" {
+					return s.closedError()
+				}
 				return nil
 			}
 			return fmt.Errorf("%w: %w", ErrNoExitStatus, s.closedError())
@@ -116,6 +128,7 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 			if err != nil {
 				return err
 			}
+			exited = true
 			// Exit status follows all output. Give the agent a chance to finish
 			// normally, but don't wait indefinitely for a lost channel_closed.
 			select {

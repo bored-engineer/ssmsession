@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 
@@ -69,7 +70,8 @@ func (c *Client) Shell(ctx context.Context, in *ShellInput) (*Shell, error) {
 	}
 	sh := &Shell{session: s, r: payloadReader{s: s}}
 	if in.Cols > 0 && in.Rows > 0 {
-		if err := sh.Resize(ctx, in.Cols, in.Rows); err != nil {
+		// A short command may have ended already, its output is still readable.
+		if err := sh.Resize(ctx, in.Cols, in.Rows); err != nil && s.ch.Err() != io.EOF {
 			return nil, errors.Join(err, s.Close())
 		}
 	}
@@ -86,7 +88,15 @@ func (s *Shell) Read(p []byte) (int, error) {
 // Write sends terminal input.
 func (s *Shell) Write(p []byte) (int, error) {
 	n, err := s.ch.Write(p)
-	return n, s.closeError(err)
+	return n, s.sendError(err)
+}
+
+// sendError replaces io.EOF, which only makes sense for reads.
+func (s *Shell) sendError(err error) error {
+	if err == io.EOF && !s.closing.Load() {
+		return s.closedError()
+	}
+	return s.closeError(err)
 }
 
 func validSize(cols, rows int) bool {
@@ -102,7 +112,7 @@ func (s *Shell) Resize(ctx context.Context, cols, rows int) error {
 	if err != nil {
 		return err
 	}
-	return s.ch.Send(ctx, message.Size, b)
+	return s.sendError(s.ch.Send(ctx, message.Size, b))
 }
 
 // payloadReader adapts Output and StdErr payloads to an io.Reader.

@@ -402,7 +402,13 @@ func TestCommand(t *testing.T) {
 		}
 	})
 	t.Run("merged", func(t *testing.T) {
-		srv, client, ctx := newClient(t, command(""))
+		srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+			s.SessionType = message.NonInteractiveCommands
+			s.Handler = func(_ context.Context, a *fakessm.Agent) string {
+				a.Send(message.Output, []byte("out"))
+				return ""
+			}
+		})
 		cmd := client.Command(target, "x")
 		cmd.MergeOutput = true
 		if err := cmd.Run(ctx); err != nil {
@@ -560,6 +566,89 @@ func TestDialSSHRefused(t *testing.T) {
 	defer conn.Close()
 	if _, err := conn.Read(make([]byte, 1)); err == nil || !strings.Contains(err.Error(), "Unable to connect to specified port") {
 		t.Errorf("Read = %v", err)
+	}
+}
+
+func TestCommandMergedFailure(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		s.SessionType = message.NonInteractiveCommands
+		s.Handler = func(context.Context, *fakessm.Agent) string { return "The user name or password is incorrect." }
+	})
+	cmd := client.Command(target, "true")
+	cmd.MergeOutput = true
+	if err := cmd.Run(ctx); err == nil || !strings.Contains(err.Error(), "password is incorrect") {
+		t.Errorf("Run = %v", err)
+	}
+}
+
+func TestCommandExitedWithoutTermination(t *testing.T) {
+	for _, code := range []int{0, 3} {
+		srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+			s.SessionType = message.NonInteractiveCommands
+			s.TerminateErr = errors.New("access denied")
+			s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+				a.Send(message.ExitCode, fmt.Appendf(nil, "EXIT_CODE: %d", code))
+				<-ctx.Done()
+				return ""
+			}
+		})
+		err := client.Command(target, "true").Run(ctx)
+		if exit := (*ssmsession.ExitError)(nil); code == 0 && err != nil || code != 0 && (!errors.As(err, &exit) || exit.Code != code || err != error(exit)) {
+			t.Errorf("Run = %v for exit status %d", err, code)
+		}
+		if n := terminated(srv); n != 1 {
+			t.Errorf("terminated %d times, want 1", n)
+		}
+	}
+}
+
+func TestShellEnded(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		s.SessionType = message.InteractiveCommands
+		s.Handler = func(_ context.Context, a *fakessm.Agent) string {
+			a.Send(message.Output, []byte("output"))
+			return "a reason"
+		}
+	})
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Command: "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-sh.Done()
+	_, writeErr := sh.Write([]byte("x"))
+	for name, err := range map[string]error{"Write": writeErr, "Resize": sh.Resize(ctx, 80, 24)} {
+		if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "a reason") {
+			t.Errorf("%s = %v", name, err)
+		}
+	}
+	if out, err := io.ReadAll(sh); err != nil || string(out) != "output" {
+		t.Errorf("output = %q, %v", out, err)
+	}
+	if err := sh.Close(); err != nil {
+		t.Errorf("Close = %v", err)
+	}
+}
+
+// The command may end before the terminal size is sent.
+func TestShellShortCommand(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		s.SkipHandshake = true
+		s.Handler = func(_ context.Context, a *fakessm.Agent) string {
+			a.Send(message.Output, []byte("output"))
+			return ""
+		}
+	})
+	for range 100 {
+		sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Command: "true", Cols: 80, Rows: 24})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := io.ReadAll(sh); err != nil || string(out) != "output" {
+			t.Fatalf("output = %q, %v", out, err)
+		}
+		if err := sh.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
