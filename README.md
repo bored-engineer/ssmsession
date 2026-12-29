@@ -126,3 +126,7 @@ cd examples && SSM_TEST_TARGET=i-0123456789abcdef0 go test -v ./live
 
 Windows nodes and KMS encryption need the additional variables described in
 [examples/live/live_test.go](examples/live/live_test.go).
+
+## License
+
+[MIT](LICENSE)
