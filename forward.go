@@ -196,10 +196,13 @@ type muxForwarder struct {
 	mux     *smux.Session
 	closed  atomic.Bool
 	refused atomic.Int64 // number of ConnectToPortError flags
+
+	mu    sync.Mutex
+	conns map[*muxConn]struct{} // writers that may still have pending data
 }
 
 func newMuxForwarder(s *session, addr Addr) (*muxForwarder, error) {
-	f := &muxForwarder{s: s, addr: addr}
+	f := &muxForwarder{s: s, addr: addr, conns: make(map[*muxConn]struct{})}
 	cfg := smux.DefaultConfig()
 	// Keep-alives are data and would defeat the idle session timeout.
 	cfg.KeepAliveDisabled = s.agentNewerThan(versionMuxNoKeepAlive)
@@ -225,7 +228,20 @@ func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
 	go func() {
 		refused := f.refused.Load()
 		stream, err := f.mux.OpenStream()
-		opened <- result{&muxConn{Stream: stream, f: f, refused: refused}, err}
+		if err != nil {
+			opened <- result{err: err}
+			return
+		}
+		f.mu.Lock()
+		if f.closed.Load() {
+			f.mu.Unlock()
+			opened <- result{err: net.ErrClosed}
+			return // closing the mux releases the stream
+		}
+		conn := newMuxConn(f, stream, refused)
+		f.conns[conn] = struct{}{}
+		f.mu.Unlock()
+		opened <- result{conn: conn}
 	}()
 	select {
 	case r := <-opened:
@@ -244,7 +260,26 @@ func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
 }
 
 func (f *muxForwarder) close() {
+	f.mu.Lock()
 	f.closed.Store(true)
+	conns := make([]*muxConn, 0, len(f.conns))
+	for c := range f.conns {
+		conns = append(conns, c)
+	}
+	f.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	// Hand accepted writes to the session before it is flushed and terminated.
+	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	defer cancel()
+	for _, c := range conns {
+		select {
+		case <-c.sent:
+		case <-f.s.Done():
+		case <-ctx.Done():
+		}
+	}
 	_ = f.mux.Close()
 }
 
@@ -260,13 +295,42 @@ func (t *muxTransport) Close() error                { return nil }
 
 type muxConn struct {
 	*smux.Stream
-	f       *muxForwarder
-	refused int64
-	read    atomic.Bool
-	closed  atomic.Bool
+	f        *muxForwarder
+	refused  int64
+	read     atomic.Bool
+	closed   atomic.Bool
+	writer   net.Conn
+	sent     chan struct{}
+	mu       sync.Mutex
+	writeErr error
+}
+
+func newMuxConn(f *muxForwarder, stream *smux.Stream, refused int64) *muxConn {
+	writer, input := net.Pipe()
+	c := &muxConn{Stream: stream, f: f, refused: refused, writer: writer, sent: make(chan struct{})}
+	go func() {
+		// The pipe owns the write deadlines, including changes during a Write.
+		// io.Copy owns its buffer, so a timed-out caller may reuse its input.
+		_, err := io.Copy(onlyWriter{stream}, input)
+		c.mu.Lock()
+		c.writeErr = err
+		c.mu.Unlock()
+		_ = input.Close()
+		close(c.sent)
+		f.mu.Lock()
+		delete(f.conns, c)
+		f.mu.Unlock()
+		// FIN must follow accepted data. It may block while the channel is
+		// stalled, so it is sent here instead of blocking the caller's Close.
+		_ = stream.Close()
+	}()
+	return c
 }
 
 func (c *muxConn) Read(p []byte) (int, error) {
+	if c.closed.Load() || c.f.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	n, err := c.Stream.Read(p)
 	if n > 0 {
 		c.read.Store(true)
@@ -293,18 +357,47 @@ func (c *muxConn) readError(err error) error {
 }
 
 func (c *muxConn) Write(p []byte) (int, error) {
-	n, err := c.Stream.Write(p)
+	n, err := c.writer.Write(p)
 	if err != nil && (c.closed.Load() || c.f.closed.Load()) {
 		err = net.ErrClosed
+	} else if err == io.ErrClosedPipe {
+		c.mu.Lock()
+		if c.writeErr != nil {
+			err = c.writeErr
+		}
+		c.mu.Unlock()
 	}
 	return n, err
 }
 
 func (c *muxConn) Close() error {
+	c.mu.Lock()
 	if c.closed.Swap(true) {
+		c.mu.Unlock()
 		return net.ErrClosed
 	}
-	return c.Stream.Close()
+	// Wake readers independently of the FIN, which may be queued behind data.
+	_ = c.Stream.SetReadDeadline(time.Now())
+	c.mu.Unlock()
+	return c.writer.Close()
+}
+
+func (c *muxConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() || c.f.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.Stream.SetReadDeadline(t)
+}
+
+func (c *muxConn) SetWriteDeadline(t time.Time) error { return c.writer.SetWriteDeadline(t) }
+
+func (c *muxConn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
 }
 
 // WriteTo hides the method of smux.Stream, which would bypass Read.

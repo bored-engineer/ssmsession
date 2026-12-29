@@ -581,7 +581,8 @@ func (c *Channel) pingLoop(ctx context.Context, t Transport) {
 // verifyLoop ends the channel if the session no longer exists. It returns once
 // the read loop made progress since activity.
 func (c *Channel) verifyLoop(ctx context.Context, activity uint64) {
-	for _, delay := range verifyAfter {
+	for attempt := 0; ; attempt++ {
+		delay := verifyAfter[min(attempt, len(verifyAfter)-1)]
 		if c.sleep(ctx, delay) != nil || c.activity.Load() != activity {
 			return
 		}
@@ -590,6 +591,11 @@ func (c *Channel) verifyLoop(ctx context.Context, activity uint64) {
 		cancel()
 		if permanent := (permanentError{}); errors.As(err, &permanent) {
 			c.finish(err, "")
+			return
+		}
+		// Exhaust the scheduled checks only after a successful verification.
+		// Transient API failures leave a silent connection's state unknown.
+		if err == nil && attempt >= len(verifyAfter)-1 {
 			return
 		}
 	}
