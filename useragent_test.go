@@ -66,7 +66,7 @@ func TestUserAgent(t *testing.T) {
 				},
 				"ResumeSession":    func(ctx context.Context) error { _, err := conn.resume(ctx); return err },
 				"TerminateSession": func(ctx context.Context) error { return (&session{client: c, id: "id"}).terminate(ctx) },
-				"GenerateDataKey":  func(ctx context.Context) error { _, _, err := c.dataKey("id", "i")(ctx, "key"); return err },
+				"GenerateDataKey":  func(ctx context.Context) error { _, _, err := c.dataKey("id", "i")(ctx, "key", ""); return err },
 				"websocket":        func(ctx context.Context) error { _, err := conn.connect(ctx, false); return err },
 			} {
 				n := len(got)

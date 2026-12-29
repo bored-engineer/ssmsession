@@ -76,9 +76,9 @@ type Config struct {
 	// because the gateway accepts connections to sessions that have just ended
 	// without telling the client. It is never called concurrently with Connect.
 	Verify func(ctx context.Context) error
-	// DataKey generates a 64 byte data key with the KMS key requested by the
-	// agent. If nil, sessions that require encryption fail.
-	DataKey func(ctx context.Context, keyID string) (plaintext, ciphertext []byte, err error)
+	// DataKey generates a 64 byte data key using the agent's KMS key and
+	// optional encryption context challenge. If nil, encrypted sessions fail.
+	DataKey func(ctx context.Context, keyID, challenge string) (plaintext, ciphertext []byte, err error)
 	// ClientVersion defaults to [DefaultClientVersion].
 	ClientVersion string
 	// Logger defaults to discarding all records. Payloads are never logged.
@@ -917,7 +917,7 @@ func (c *Channel) setupEncryption(params json.RawMessage) (any, error) {
 	if err := json.Unmarshal(params, &req); err != nil {
 		return nil, err
 	}
-	plaintext, ciphertext, err := c.cfg.DataKey(c.ctx, req.KMSKeyID)
+	plaintext, ciphertext, err := c.cfg.DataKey(c.ctx, req.KMSKeyID, req.Challenge)
 	if err != nil {
 		return nil, fmt.Errorf("generating data key: %w", err)
 	}
@@ -929,7 +929,10 @@ func (c *Channel) setupEncryption(params json.RawMessage) (any, error) {
 	c.cipher = cipher
 	c.mu.Unlock()
 	c.handshake.Encrypted = true
-	return message.KMSEncryptionResponse{KMSCipherTextKey: ciphertext}, nil
+	return message.KMSEncryptionResponse{
+		KMSCipherTextKey:         ciphertext,
+		ChallengeAcknowledgement: req.Challenge != "",
+	}, nil
 }
 
 // handleChallenge proves possession of the data key.

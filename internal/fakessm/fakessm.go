@@ -38,6 +38,7 @@ type Server struct {
 	Properties    any
 	SkipHandshake bool
 	KMSKeyID      string
+	KMSChallenge  string // if set, require challenge acknowledgement
 	ExtraAction   message.ActionType
 	// Mangle, if set, replaces a frame with zero or more others.
 	ToClient, ToAgent func(frame []byte) [][]byte
@@ -357,9 +358,13 @@ func (a *Agent) shake() error {
 		"ActionParameters": map[string]any{"SessionType": a.s.SessionType, "Properties": a.s.Properties},
 	}}
 	if a.s.KMSKeyID != "" {
+		params := map[string]string{"KMSKeyId": a.s.KMSKeyID}
+		if a.s.KMSChallenge != "" {
+			params["Challenge"] = a.s.KMSChallenge
+		}
 		actions = append(actions, map[string]any{
 			"ActionType":       "KMSEncryption",
-			"ActionParameters": map[string]any{"KMSKeyId": a.s.KMSKeyID},
+			"ActionParameters": params,
 		})
 	}
 	if a.s.ExtraAction != "" {
@@ -379,6 +384,14 @@ func (a *Agent) shake() error {
 			return fmt.Errorf("%s failed on client: %s", action.ActionType, action.Error)
 		}
 		if action.ActionType == message.ActionKMSEncryption {
+			fields, _ := action.ActionResult.(map[string]any)
+			ack, present := fields["ChallengeAcknowledgement"]
+			if a.s.KMSChallenge != "" && ack != true {
+				return errors.New("missing KMS challenge acknowledgement")
+			}
+			if a.s.KMSChallenge == "" && present {
+				return errors.New("unexpected KMS challenge acknowledgement")
+			}
 			result, _ := json.Marshal(action.ActionResult)
 			var resp message.KMSEncryptionResponse
 			if err := json.Unmarshal(result, &resp); err != nil {

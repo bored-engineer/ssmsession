@@ -267,15 +267,20 @@ func (s *session) closedError() error {
 	return fmt.Errorf("ssmsession: session %s closed: %w", s.id, err)
 }
 
-func (c *Client) dataKey(sessionID, target string) func(context.Context, string) ([]byte, []byte, error) {
-	return func(ctx context.Context, keyID string) ([]byte, []byte, error) {
+func (c *Client) dataKey(sessionID, target string) func(context.Context, string, string) ([]byte, []byte, error) {
+	return func(ctx context.Context, keyID, challenge string) ([]byte, []byte, error) {
+		ec := map[string]string{
+			"aws:ssm:SessionId": sessionID,
+			"aws:ssm:TargetId":  target,
+		}
+		if challenge != "" {
+			// The agent supplies the exact string it will use for KMS Decrypt.
+			ec["aws:ssm:RandomChallenge"] = challenge
+		}
 		out, err := c.opts.KMS.GenerateDataKey(ctx, &kms.GenerateDataKeyInput{
-			KeyId:         &keyID,
-			NumberOfBytes: aws.Int32(64),
-			EncryptionContext: map[string]string{
-				"aws:ssm:SessionId": sessionID,
-				"aws:ssm:TargetId":  target,
-			},
+			KeyId:             &keyID,
+			NumberOfBytes:     aws.Int32(64),
+			EncryptionContext: ec,
 		}, kmsUserAgent)
 		if err != nil {
 			return nil, nil, err

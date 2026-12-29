@@ -98,6 +98,10 @@ func TestShell(t *testing.T) {
 		"handshake":    nil,
 		"no handshake": func(s *fakessm.Server) { s.SkipHandshake = true },
 		"encrypted":    func(s *fakessm.Server) { s.KMSKeyID = "arn:aws:kms:us-east-1:1:key/k" },
+		"encrypted with KMS challenge": func(s *fakessm.Server) {
+			s.KMSKeyID = "arn:aws:kms:us-east-1:1:key/k"
+			s.KMSChallenge = "+/8AAQIDBAUGBwgJCgsMDQ=="
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, client, ctx := newClient(t, func(s *fakessm.Server) {
@@ -122,7 +126,7 @@ func TestShell(t *testing.T) {
 				t.Fatalf("prompt = %q, %v (%s)", prompt, err, sh.CloseReason())
 			}
 			checkEcho(t, sh, 5000)
-			if got := sh.Handshake().Encrypted; got != (name == "encrypted") {
+			if got := sh.Handshake().Encrypted; got != (srv.KMSKeyID != "") {
 				t.Errorf("Encrypted = %v", got)
 			}
 			if name != "no handshake" && sh.Handshake().CustomerMessage != "welcome" {
@@ -145,8 +149,14 @@ func TestShell(t *testing.T) {
 				t.Errorf("document = %q", document(srv))
 			}
 			defer srv.Lock()()
-			if name == "encrypted" {
-				if ec := srv.Contexts[0]; ec["aws:ssm:SessionId"] != sh.ID() || ec["aws:ssm:TargetId"] != target {
+			if srv.KMSKeyID != "" {
+				if len(srv.Contexts) != 1 {
+					t.Fatalf("got %d KMS requests, want 1", len(srv.Contexts))
+				}
+				ec := srv.Contexts[0]
+				challenge, present := ec["aws:ssm:RandomChallenge"]
+				if ec["aws:ssm:SessionId"] != sh.ID() || ec["aws:ssm:TargetId"] != target ||
+					challenge != srv.KMSChallenge || present != (srv.KMSChallenge != "") {
 					t.Errorf("encryption context = %v", ec)
 				}
 			}

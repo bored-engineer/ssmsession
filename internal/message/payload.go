@@ -121,13 +121,15 @@ type SessionTypeRequest struct {
 
 // KMSEncryptionRequest is the parameters of [ActionKMSEncryption].
 type KMSEncryptionRequest struct {
-	KMSKeyID string `json:"KMSKeyId"`
+	KMSKeyID  string `json:"KMSKeyId"`
+	Challenge string `json:",omitempty"`
 }
 
 // KMSEncryptionResponse is the result of [ActionKMSEncryption].
 type KMSEncryptionResponse struct {
-	KMSCipherTextKey  []byte
-	KMSCipherTextHash []byte
+	KMSCipherTextKey         []byte
+	KMSCipherTextHash        []byte
+	ChallengeAcknowledgement bool `json:",omitempty"`
 }
 
 // HandshakeResponsePayload is the payload of a [HandshakeResponse] message.
