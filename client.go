@@ -203,12 +203,14 @@ func (s *session) CloseReason() string { return s.ch.CloseReason() }
 
 // Close delivers pending data, terminates the session and releases its
 // resources. It reports unconfirmed data delivery and termination failures.
+// Output that was not read yet is discarded, unless the session has ended.
 func (s *session) Close() error {
 	s.closeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
 		if s.ch.Err() == nil {
 			s.closing.Store(true)
+			s.discardOutput(ctx)
 			if s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
 				_ = s.ch.SendFlag(ctx, message.TerminateSession)
 			}
@@ -230,6 +232,18 @@ func (s *session) Close() error {
 		_ = s.ch.Close()
 	})
 	return s.closeErr
+}
+
+// discardOutput receives until ctx or the session ends. Acknowledgements are
+// queued behind output, so they are not seen while nothing receives it.
+func (s *session) discardOutput(ctx context.Context) {
+	go func() {
+		for {
+			if _, _, err := s.ch.Receive(ctx); err != nil {
+				return
+			}
+		}
+	}()
 }
 
 func (s *session) terminate(ctx context.Context) error {

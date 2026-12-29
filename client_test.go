@@ -563,6 +563,66 @@ func TestDialSSHRefused(t *testing.T) {
 	}
 }
 
+// flood waits for input and then sends more than the client buffers.
+func flood(ctx context.Context, a *fakessm.Agent) string {
+	select {
+	case <-a.In:
+	case <-ctx.Done():
+	}
+	for range 3000 {
+		a.Send(message.Output, []byte("x"))
+	}
+	for {
+		select {
+		case <-a.In:
+		case <-ctx.Done():
+			return ""
+		}
+	}
+}
+
+func TestCloseWithUnreadOutput(t *testing.T) {
+	for name, tc := range map[string]struct {
+		typ  message.SessionType
+		dial func(context.Context, *ssmsession.Client) (io.WriteCloser, error)
+	}{
+		"shell": {message.InteractiveCommands, func(ctx context.Context, c *ssmsession.Client) (io.WriteCloser, error) {
+			return c.Shell(ctx, &ssmsession.ShellInput{Target: target, Command: "yes"})
+		}},
+		"ssh": {message.Port, func(ctx context.Context, c *ssmsession.Client) (io.WriteCloser, error) {
+			return c.DialSSH(ctx, &ssmsession.SSHInput{Target: target})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+				s.SessionType, s.Handler = tc.typ, flood
+			})
+			conn, err := tc.dial(ctx, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write([]byte("start")); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(300 * time.Millisecond) // until the client stops reading
+			if _, err := conn.Write([]byte("stop")); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			if err := conn.Close(); err != nil {
+				t.Errorf("Close = %v", err)
+			}
+			if d := time.Since(start); d > 2*time.Second {
+				t.Errorf("Close took %v", d)
+			}
+			if n := terminated(srv); n != 1 {
+				t.Errorf("terminated %d times, want 1", n)
+			}
+		})
+	}
+}
+
 func TestDialSSHRemoteEndWithUnreadOutput(t *testing.T) {
 	const greeting = "unread greeting"
 	_, client, ctx := newClient(t, func(s *fakessm.Server) {

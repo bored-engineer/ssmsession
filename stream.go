@@ -164,6 +164,7 @@ func (c *Conn) Close() error {
 		// agent doesn't respond.
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
+		c.discardOutput(ctx)
 		select {
 		case <-c.sent:
 			c.err = c.writeErr
