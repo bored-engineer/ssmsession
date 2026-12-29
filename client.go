@@ -8,6 +8,9 @@
 // The context passed to a method that starts a session only governs starting it.
 // Sessions must be closed, for which [context.AfterFunc] can be used if they
 // should end with a context. The exception is [Cmd.Run], which does so itself.
+//
+// The user agent of all requests includes go-ssm and its version, for example to
+// find them in CloudTrail.
 package ssmsession
 
 import (
@@ -124,7 +127,7 @@ type session struct {
 // startAny starts a session and waits for the agent to accept it. ctx only
 // governs startAny itself.
 func (c *Client) startAny(ctx context.Context, in *ssm.StartSessionInput) (*session, error) {
-	out, err := c.opts.SSM.StartSession(ctx, in)
+	out, err := c.opts.SSM.StartSession(ctx, in, ssmUserAgent)
 	if err != nil {
 		return nil, fmt.Errorf("ssmsession: starting session: %w", err)
 	}
@@ -226,7 +229,7 @@ func (s *session) Close() error {
 func (s *session) terminate(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 	defer cancel()
-	_, err := s.client.opts.SSM.TerminateSession(ctx, &ssm.TerminateSessionInput{SessionId: &s.id})
+	_, err := s.client.opts.SSM.TerminateSession(ctx, &ssm.TerminateSessionInput{SessionId: &s.id}, ssmUserAgent)
 	if err == nil || alreadyEnded(err) {
 		return nil
 	}
@@ -267,7 +270,7 @@ func (c *Client) dataKey(sessionID, target string) func(context.Context, string)
 				"aws:ssm:SessionId": sessionID,
 				"aws:ssm:TargetId":  target,
 			},
-		})
+		}, kmsUserAgent)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -299,6 +302,7 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 		URL:        c.url,
 		Token:      c.token,
 		ClientID:   c.clientID,
+		UserAgent:  userAgentName + "/" + moduleVersion(),
 		HTTPClient: c.client.opts.HTTPClient,
 	}
 	if c.client.creds != nil {
@@ -308,7 +312,7 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 }
 
 func (c *connector) resume(ctx context.Context) (*ssm.ResumeSessionOutput, error) {
-	out, err := c.client.opts.SSM.ResumeSession(ctx, &ssm.ResumeSessionInput{SessionId: &c.id})
+	out, err := c.client.opts.SSM.ResumeSession(ctx, &ssm.ResumeSessionInput{SessionId: &c.id}, ssmUserAgent)
 	if err != nil && alreadyEnded(err) {
 		return nil, datachannel.Permanent(ErrEnded)
 	} else if err != nil {

@@ -38,6 +38,8 @@ type WebsocketConfig struct {
 	ClientID string
 	// ClientVersion defaults to [DefaultClientVersion].
 	ClientVersion string
+	// UserAgent is sent with the upgrade request if set.
+	UserAgent string
 	// HTTPClient defaults to [http.DefaultClient].
 	HTTPClient *http.Client
 	// Sign, if set, signs the upgrade request.
@@ -57,6 +59,9 @@ func DialWebsocket(ctx context.Context, cfg WebsocketConfig) (Transport, error) 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.URL, nil)
 	if err != nil {
 		return nil, Permanent(err)
+	}
+	if cfg.UserAgent != "" {
+		req.Header.Set("User-Agent", cfg.UserAgent)
 	}
 	if cfg.Sign != nil {
 		if err := cfg.Sign(ctx, req); err != nil {

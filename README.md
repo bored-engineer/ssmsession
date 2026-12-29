@@ -65,6 +65,8 @@ tag, name or IP address, and replacing the plugin of the AWS CLI.
 `ssm:StartSession`, `ssm:ResumeSession` and `ssm:TerminateSession`, plus `kms:GenerateDataKey` if sessions are
 encrypted. Policies may also require `ssmmessages:OpenDataChannel`.
 
+The user agent of all requests includes `go-ssm/<version>`, for example to find them in CloudTrail.
+
 ## Agent versions
 
 | Feature | Minimum agent version |
