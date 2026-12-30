@@ -99,3 +99,34 @@ func TestMuxFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestMuxCloseWaitsForWrite closes a forwarder while smux writes to the session.
+func TestMuxCloseWaitsForWrite(t *testing.T) {
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.SessionType, srv.Properties = message.Port, fakessm.PortProperties
+	srv.Handler = fakessm.Mux("127.0.0.1:1")
+	client := New(aws.Config{}, func(o *Options) { o.SSM, o.KMS = srv, srv })
+	f, err := client.Forward(t.Context(), &ForwardInput{Target: "i-1", Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mux.conn.writing <- struct{}{} // as Write does
+	closed := make(chan error, 1)
+	go func() { closed <- f.Close() }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close = %v before the write finished", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if srv.Agent().Ended() {
+		t.Error("the session was terminated before the write finished")
+	}
+	<-f.mux.conn.writing
+	if err := <-closed; err != nil {
+		t.Errorf("Close = %v", err)
+	}
+	if n, err := f.mux.conn.Write([]byte("late")); n != 0 || !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("Write after Close = %d, %v", n, err)
+	}
+}

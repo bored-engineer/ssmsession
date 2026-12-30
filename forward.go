@@ -350,6 +350,7 @@ type muxForwarder struct {
 	s       *session
 	addr    Addr
 	mux     *smux.Session
+	conn    *muxTransport
 	closed  atomic.Bool
 	refused atomic.Int64 // number of ConnectToPortError flags
 
@@ -374,11 +375,12 @@ func muxConfig(agentVersion string, reconnectTimeout time.Duration) *smux.Config
 func newMuxForwarder(s *session, addr Addr) (*muxForwarder, error) {
 	f := &muxForwarder{s: s, addr: addr, conns: make(map[*muxConn]struct{}), done: make(chan struct{})}
 	var err error
-	f.mux, err = smux.Client(&muxTransport{s: s, r: payloadReader{s: s, onFlag: func(flag message.FlagValue) {
+	f.conn = &muxTransport{s: s, writing: make(chan struct{}, 1), closed: make(chan struct{}), r: payloadReader{s: s, onFlag: func(flag message.FlagValue) {
 		if flag == message.ConnectToPortError {
 			f.refused.Add(1)
 		}
-	}}}, muxConfig(s.Handshake().AgentVersion, s.client.opts.ReconnectTimeout))
+	}}}
+	f.mux, err = smux.Client(f.conn, muxConfig(s.Handshake().AgentVersion, s.client.opts.ReconnectTimeout))
 	if err != nil {
 		return nil, err
 	}
@@ -498,6 +500,9 @@ func (f *muxForwarder) close() error {
 		}
 	}
 	_ = f.mux.Close()
+	// The FIN of a connection may still be written. It must not follow the
+	// request to terminate the session, which the agent stops reading after.
+	f.conn.wait(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.writeErr
@@ -507,12 +512,27 @@ func (f *muxForwarder) close() error {
 type muxTransport struct {
 	s *session
 	r payloadReader
+
+	writing chan struct{} // held by Write
+	closed  chan struct{}
+	once    sync.Once
 }
 
 func (t *muxTransport) Read(p []byte) (int, error) { return t.r.Read(p) }
 
 // Write replaces io.EOF, which smux uses for streams closed by the remote side.
 func (t *muxTransport) Write(p []byte) (int, error) {
+	select {
+	case t.writing <- struct{}{}:
+		defer func() { <-t.writing }()
+	case <-t.closed:
+		return 0, io.ErrClosedPipe
+	}
+	select {
+	case <-t.closed:
+		return 0, io.ErrClosedPipe
+	default:
+	}
 	n, err := t.s.ch.Write(p)
 	if err == io.EOF {
 		err = t.s.closedError()
@@ -520,7 +540,21 @@ func (t *muxTransport) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (t *muxTransport) Close() error { return nil }
+// Close prevents further writes. It is called by smux and doesn't wait for a
+// current Write, which may be blocked for long.
+func (t *muxTransport) Close() error {
+	t.once.Do(func() { close(t.closed) })
+	return nil
+}
+
+// wait returns once a Write that preceded Close has finished.
+func (t *muxTransport) wait(ctx context.Context) {
+	select {
+	case t.writing <- struct{}{}:
+		<-t.writing
+	case <-ctx.Done():
+	}
+}
 
 type muxConn struct {
 	*smux.Stream
