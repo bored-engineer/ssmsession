@@ -343,18 +343,39 @@ func startOutOfBand(t *testing.T) (*fakessm.Server, *ssm.StartSessionOutput) {
 	return srv, out
 }
 
-func TestAttachResumeDeniedFailsImmediately(t *testing.T) {
+// The SDK retries temporary errors by itself, and others such as missing
+// credentials are not always API errors. The session may be in use by its owner.
+func TestAttachFailureKeepsSession(t *testing.T) {
 	t.Parallel()
-	srv, started := startOutOfBand(t)
-	srv.ResumeErr = &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	_, err := attachTestClient(srv).AttachShell(ctx, &ssmsession.AttachInput{SessionID: aws.ToString(started.SessionId)})
-	if err == nil || !strings.Contains(err.Error(), "AccessDeniedException") {
-		t.Fatalf("AttachShell = %v, want the API error", err)
-	}
-	if srv.Resumed != 1 {
-		t.Fatalf("Resumed = %d, want 1", srv.Resumed)
+	for name, tc := range map[string]struct {
+		resumeErr  error
+		stream     string
+		wantErr    string
+		wantResume int
+	}{
+		"denied":      {&smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}, "", "AccessDeniedException", 1},
+		"credentials": {errors.New("no credentials found"), "", "no credentials found", 1},
+		"stream":      {nil, "ws://example.com/v1/data-channel/x", "insecure stream URL", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv, started := startOutOfBand(t)
+			srv.ResumeErr = tc.resumeErr
+			in := &ssmsession.AttachInput{SessionID: aws.ToString(started.SessionId)}
+			if tc.stream != "" {
+				in.StreamURL, in.TokenValue = tc.stream, "token"
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			_, err := attachTestClient(srv).AttachShell(ctx, in)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("AttachShell = %v, want %q", err, tc.wantErr)
+			}
+			defer srv.Lock()()
+			if srv.Resumed != tc.wantResume || len(srv.Terminated) != 0 {
+				t.Errorf("Resumed = %d, Terminated = %v, want %d and none", srv.Resumed, srv.Terminated, tc.wantResume)
+			}
+		})
 	}
 }
 

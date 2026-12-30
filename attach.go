@@ -16,7 +16,8 @@ import (
 )
 
 // AttachInput describes a session started out of band (for example by AWS
-// CloudShell, ecs:ExecuteCommand, or an external ssm:StartSession call).
+// CloudShell, ecs:ExecuteCommand, or an external ssm:StartSession call). Closing
+// the returned value ends the session, but failing to connect to it does not.
 type AttachInput struct {
 	// SessionID identifies the session. Required if StreamURL or TokenValue is
 	// empty; otherwise inferred from StreamURL when omitted. No other client may
@@ -157,6 +158,7 @@ func (c *Client) attach(ctx context.Context, in *AttachInput, want ...message.Se
 		detached:    detached,
 
 		allowUnsigned: hasStream,
+		keepOnFailure: true,
 	})
 	if err != nil {
 		return nil, err

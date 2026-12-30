@@ -180,6 +180,9 @@ type openParams struct {
 	detached    bool
 	// allowUnsigned connects without a signature if there are no credentials.
 	allowUnsigned bool
+	// keepOnFailure is set for sessions that were not started by the client. It
+	// must not end them if it fails to connect.
+	keepOnFailure bool
 }
 
 // startAny starts a session and waits for the agent to accept it. ctx only
@@ -234,7 +237,7 @@ func (c *Client) openSession(ctx context.Context, p openParams) (*session, error
 		} else {
 			openErr = fmt.Errorf("ssmsession: %w", err)
 		}
-		if !s.detached {
+		if !s.detached && !p.keepOnFailure {
 			return nil, errors.Join(openErr, s.terminate(ctx))
 		}
 		return nil, openErr
@@ -427,9 +430,10 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 	}
 	if resume || c.resumeFirst {
 		out, err := c.resume(ctx)
-		if apiErr := smithy.APIError(nil); !resume && errors.As(err, &apiErr) {
+		if err != nil && !resume {
 			// There is no session to preserve yet, and the SDK has already
-			// retried errors that may be temporary.
+			// retried errors that may be temporary. Others, such as missing
+			// credentials, don't go away.
 			return nil, datachannel.Permanent(err)
 		} else if err != nil {
 			return nil, err
