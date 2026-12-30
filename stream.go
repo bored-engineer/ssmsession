@@ -169,7 +169,7 @@ func (c *Conn) Close() error {
 		// Writes to a pipe return once they are read, wait for the last one to
 		// be sent. This can't block for long as the session is closed if the
 		// agent doesn't respond.
-		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), c.client.opts.CloseTimeout)
 		defer cancel()
 		c.discardOutput(ctx)
 		select {

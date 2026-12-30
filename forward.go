@@ -1,6 +1,7 @@
 package ssmsession
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -33,9 +34,7 @@ var (
 	errKeepAlive    = errors.New("no data was received in time")
 )
 
-// halfCloseTimeout bounds how long [Forwarder.Serve] waits for more output once
-// the local side stopped sending.
-const halfCloseTimeout = 5 * time.Second
+const defaultHalfCloseTimeout = 5 * time.Second
 
 // ForwardInput configures [Client.Forward].
 type ForwardInput struct {
@@ -54,6 +53,12 @@ type ForwardInput struct {
 	Parameters map[string][]string
 	// Reason is recorded in the session history.
 	Reason string
+	// HalfCloseTimeout is how long [Forwarder.Serve] waits for more output of
+	// the destination once the local side has stopped sending. Increase it for
+	// clients that do so before a slow response. It defaults to 5 seconds, and
+	// connections are closed immediately if it is negative. It has no effect on
+	// agents without multiplexing.
+	HalfCloseTimeout time.Duration
 }
 
 // Forwarder opens connections to a single destination. Multiplexing agents
@@ -64,8 +69,10 @@ type Forwarder struct {
 	*session
 	mux   *muxForwarder
 	basic *basicForwarder
-	once  sync.Once
-	err   error
+	// linger is how long Serve waits for output after the end of the input.
+	linger time.Duration
+	once   sync.Once
+	err    error
 }
 
 // Forward starts a port forwarding session. It needs agent 2.3.714.0 or later,
@@ -101,7 +108,7 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 	if err != nil {
 		return nil, err
 	}
-	f := &Forwarder{session: s}
+	f := &Forwarder{session: s, linger: cmp.Or(in.HalfCloseTimeout, defaultHalfCloseTimeout)}
 	addr := Addr{in.Target, in.Host, in.Port}
 	if s.agentNewerThan(versionMux) {
 		f.mux, err = newMuxForwarder(s, addr)
@@ -222,11 +229,11 @@ func (f *Forwarder) Dial(ctx context.Context) (net.Conn, error) {
 // Unix. Temporary errors of l, such as too many open files, are retried.
 //
 // The destination is not told if the local side only stops sending. Its output
-// is still forwarded until it closes the connection or sends nothing for 5
-// seconds. Agents without multiplexing disconnect it immediately instead, as
+// is still forwarded until it closes the connection or sends nothing for
+// [ForwardInput.HalfCloseTimeout]. Agents without multiplexing disconnect it immediately instead, as
 // other connections have to wait for it.
 func (f *Forwarder) Serve(ctx context.Context, l net.Listener) error {
-	linger := halfCloseTimeout
+	linger := f.linger
 	if f.basic != nil {
 		linger = 0
 	}
@@ -536,7 +543,7 @@ func (f *muxForwarder) close() error {
 		_ = c.Close()
 	}
 	// Hand accepted writes to the session before it is flushed and terminated.
-	ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), f.s.client.opts.CloseTimeout)
 	defer cancel()
 	for _, c := range conns {
 		select {

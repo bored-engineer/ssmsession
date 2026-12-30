@@ -39,8 +39,12 @@ import (
 	"github.com/google/uuid"
 )
 
-// closeTimeout bounds the graceful part of closing a session.
-const closeTimeout = 5 * time.Second
+const (
+	defaultCloseTimeout = 5 * time.Second
+	// terminateTimeout bounds the request to terminate a session. It is not
+	// configurable, as the session stays open if there is no time for it.
+	terminateTimeout = 5 * time.Second
+)
 
 // ErrEnded is returned if the remote side ended the session while the client was
 // disconnected. Output may have been lost.
@@ -71,6 +75,12 @@ type Options struct {
 	// ReconnectTimeout bounds the time spent resuming a session after its
 	// connection is lost. It defaults to 1 minute.
 	ReconnectTimeout time.Duration
+	// CloseTimeout bounds the time that closing a session, connection or
+	// [Forwarder] spends on handing over pending data. Up to half of it is
+	// then spent on waiting for the agent to acknowledge the data. Terminating
+	// the session afterwards may take another 5 seconds. Increase it if much
+	// data may be pending on a slow connection. It defaults to 5 seconds.
+	CloseTimeout time.Duration
 	// SendInterval is the minimum delay between outgoing data messages,
 	// including retries and replay after reconnecting. Acknowledgements
 	// are sent without delay. New sets it to 1ms before calling its
@@ -107,6 +117,9 @@ func New(cfg aws.Config, optFns ...func(*Options)) *Client {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
 	opts.ReconnectTimeout = cmp.Or(opts.ReconnectTimeout, time.Minute)
+	if opts.CloseTimeout <= 0 {
+		opts.CloseTimeout = defaultCloseTimeout
+	}
 	return &Client{opts: opts, region: cfg.Region, creds: cfg.Credentials, signer: v4.NewSigner()}
 }
 
@@ -221,7 +234,7 @@ func (s *session) CloseReason() string { return s.ch.CloseReason() }
 // Output that was not read yet is discarded, unless the session has ended.
 func (s *session) Close() error {
 	s.closeOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), s.client.opts.CloseTimeout)
 		defer cancel()
 		if s.ch.Err() == nil {
 			s.closing.Store(true)
@@ -231,7 +244,7 @@ func (s *session) Close() error {
 			if s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
 				_ = s.ch.SendFlag(ctx, message.TerminateSession)
 			}
-			flushCtx, cancel := context.WithTimeout(ctx, closeTimeout/2)
+			flushCtx, cancel := context.WithTimeout(ctx, s.client.opts.CloseTimeout/2)
 			s.closeErr = s.ch.Flush(flushCtx)
 			cancel()
 		} else {
@@ -264,7 +277,7 @@ func (s *session) discardOutput(ctx context.Context) {
 }
 
 func (s *session) terminate(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminateTimeout)
 	defer cancel()
 	_, err := s.client.opts.SSM.TerminateSession(ctx, &ssm.TerminateSessionInput{SessionId: &s.id}, ssmUserAgent)
 	if err == nil || alreadyEnded(err) {
