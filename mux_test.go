@@ -89,8 +89,12 @@ func TestMuxFailure(t *testing.T) {
 			if err := f.Close(); err != nil {
 				t.Errorf("Close = %v", err)
 			}
-			if n := len(srv.Terminated); n != 1 {
-				t.Errorf("the session was terminated %d times", n)
+			// Either by the flag sent to the agent or by the API.
+			for !srv.Agent().Ended() {
+				if ctx.Err() != nil {
+					t.Fatal("the session was not ended")
+				}
+				time.Sleep(time.Millisecond)
 			}
 		})
 	}
