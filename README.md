@@ -73,6 +73,8 @@ Host i-* mi-*
     ProxyCommand ssm ssh %h %p
 ```
 
+In a terminal, `ssm shell` and `ssm attach` recognize escapes at the start of a line, like OpenSSH: `~.` disconnects even if the remote side hangs, `~~` sends `~`, and `~?` shows help. Use `--escape-char` to change the character, or disable it with `none`.
+
 Common flags (`--profile`, `--region`, `--document`, `--reason`, `--param key=value`, `--fast`, `--reconnect-timeout`, `--close-timeout`, `-v`/`--verbose`) are accepted before or after the subcommand. Run `ssm help` or `ssm help <command>` for full usage.
 
 ## Features

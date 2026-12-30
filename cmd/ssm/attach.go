@@ -56,6 +56,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		asSSH            bool
 		localAddr        string
 		halfCloseTimeout time.Duration
+		escapeChar       string
 	)
 	fs.StringVar(&sessionID, "session-id", "", "SSM session ID (also accepted as positional arg or SSM_SESSION_ID)")
 	fs.StringVar(&streamURL, "url", "", "data channel stream URL (or SSM_STREAM_URL)")
@@ -67,6 +68,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 	fs.BoolVar(&asSSH, "ssh", false, "attach as a raw SSH stream (for OpenSSH ProxyCommand)")
 	fs.StringVarP(&localAddr, "local", "L", "", "attach as a port forwarder listening on `[bind_addr:]port`")
 	fs.DurationVar(&halfCloseTimeout, "half-close-timeout", 0, "how long to wait for output after a local client stops sending (with -L)")
+	fs.StringVar(&escapeChar, "escape-char", "~", escapeUsage)
 	opts.registerClient(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(a.stderr, "Usage: ssm attach [flags] [session-id]")
@@ -109,6 +111,10 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		return errors.New("--document, --reason, and --param cannot be used with attach")
 	}
 	if err := opts.validate(); err != nil {
+		return err
+	}
+	escape, err := parseEscapeChar(escapeChar)
+	if err != nil {
 		return err
 	}
 
@@ -155,7 +161,6 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 	}
 
 	var client *ssmsession.Client
-	var err error
 	if a.newClient == nil && streamURL != "" && tokenValue != "" && hasPresignedSig(streamURL) &&
 		opts.profile == "" && opts.region == "" && target == "" {
 		client = ssmsession.New(aws.Config{}, a.clientOptions(opts)...)
@@ -221,7 +226,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		if detach {
 			eofSeq = ""
 		}
-		return a.serveShell(ctx, sh, isTTY, fd, in.Cols, in.Rows, eofSeq)
+		return a.serveShell(ctx, sh, isTTY, fd, in.Cols, in.Rows, eofSeq, escape)
 	}
 }
 

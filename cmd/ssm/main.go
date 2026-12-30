@@ -234,6 +234,8 @@ func (a *app) runHelp(args []string) error {
 func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) error {
 	fs := newFlagSet("ssm shell", a.stderr)
 	fs.SetInterspersed(false)
+	var escapeChar string
+	fs.StringVar(&escapeChar, "escape-char", "~", escapeUsage)
 	opts.register(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(a.stderr, "Usage: ssm shell [flags] <target> [command...]")
@@ -252,6 +254,10 @@ func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) err
 		return errors.New("missing target")
 	}
 	target, command := pos[0], strings.Join(pos[1:], " ")
+	escape, err := parseEscapeChar(escapeChar)
+	if err != nil {
+		return err
+	}
 
 	client, err := a.client(ctx, opts)
 	if err != nil {
@@ -276,16 +282,20 @@ func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) err
 	if command != "" {
 		eofSeq = "\x04"
 	}
-	return a.serveShell(ctx, sh, isTTY, fd, in.Cols, in.Rows, eofSeq)
+	return a.serveShell(ctx, sh, isTTY, fd, in.Cols, in.Rows, eofSeq, escape)
 }
 
-func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, fd, cols, rows int, eofSeq string) error {
+func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, fd, cols, rows int, eofSeq string, escape byte) error {
 	if msg := sh.Handshake().CustomerMessage; msg != "" {
 		fmt.Fprintln(a.stderr, strings.TrimRight(msg, "\r\n"))
 	}
 	pipeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	local := *a
 	if isTTY {
+		if escape != 0 {
+			local.stdin = &escapeReader{r: a.stdin, char: escape, help: func() { escapeHelp(a.stderr, escape) }}
+		}
 		state, err := term.MakeRaw(fd)
 		if err != nil {
 			return errors.Join(err, sh.Close())
@@ -298,7 +308,7 @@ func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, 
 			return sh.Resize(pipeCtx, c, r)
 		})
 	}
-	err := a.pipe(pipeCtx, sh, func() {
+	err := local.pipe(pipeCtx, sh, func() {
 		if eofSeq != "" {
 			_, _ = io.WriteString(sh, eofSeq)
 		} else {
@@ -438,6 +448,11 @@ func (a *app) pipe(ctx context.Context, rw io.ReadWriteCloser, inputEnded func()
 	case err = <-errc:
 	case err = <-inc:
 	case <-ctx.Done():
+	}
+	if errors.Is(err, errDisconnected) {
+		// Closing may take a few seconds if the remote side hangs.
+		fmt.Fprint(a.stderr, "\r\ndisconnecting\r\n")
+		err = nil
 	}
 	return errors.Join(err, rw.Close())
 }
