@@ -1,14 +1,11 @@
 # ssmsession [![Go Reference](https://pkg.go.dev/badge/github.com/bored-engineer/ssmsession.svg)](https://pkg.go.dev/github.com/bored-engineer/ssmsession)
 
-A Go client for [AWS Systems Manager Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html):
-open shells, run commands, forward ports and connect to SSH servers, without the `session-manager-plugin` binary.
+A Go library and standalone CLI for [AWS Systems Manager Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html): open shells, run commands, forward ports, and connect to SSH servers without the `session-manager-plugin` binary.
 
 > [!NOTE]
-> AWS does not document the protocol that sessions use after they are started. This library follows AWS's open source
-> [plugin](https://github.com/aws/session-manager-plugin) and [agent](https://github.com/aws/amazon-ssm-agent).
-> The protocol could change without notice, although that is unlikely as it would also break existing versions of these.
+> AWS does not document the post-`StartSession` wire protocol. This project follows AWS's open source [session-manager-plugin](https://github.com/aws/session-manager-plugin) and [amazon-ssm-agent](https://github.com/aws/amazon-ssm-agent).
 
-## Usage
+## Library
 
 ```bash
 go get github.com/bored-engineer/ssmsession
@@ -17,27 +14,31 @@ go get github.com/bored-engineer/ssmsession
 ```go
 import "github.com/bored-engineer/ssmsession"
 
-client := ssmsession.New(cfg) // an aws.Config
+client := ssmsession.New(cfg) // aws.Config
 
-// Run a command, like os/exec. Failures are reported as *ssmsession.ExitError.
+// Run a non-interactive command (like os/exec). Non-zero exits return *ssmsession.ExitError.
 out, err := client.Command("i-0123456789abcdef0", "uname -a").Output(ctx)
 
-// Forward a port. Each connection is a net.Conn, multiplexed over one session.
-fwd, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: "i-0123456789abcdef0", Host: "db.internal", Port: 5432})
+// Forward a port. Connections are net.Conn values multiplexed over one session.
+fwd, err := client.Forward(ctx, &ssmsession.ForwardInput{
+	Target: "i-0123456789abcdef0",
+	Host:   "db.internal",
+	Port:   5432,
+})
 defer fwd.Close()
 conn, err := fwd.Dial(ctx)
-err = fwd.Serve(ctx, listener) // or accept from any net.Listener
+err = fwd.Serve(ctx, listener) // or serve any net.Listener
 
-// Connect to sshd, for use with ssh.NewClientConn.
+// Connect directly to sshd (e.g. for ssh.NewClientConn).
 conn, err = client.DialSSH(ctx, &ssmsession.SSHInput{Target: "i-0123456789abcdef0"})
 
-// Open an interactive shell, an io.ReadWriteCloser with Resize.
+// Open an interactive shell (io.ReadWriteCloser with Resize).
 sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: "i-0123456789abcdef0", Cols: 80, Rows: 24})
 ```
 
 ## CLI
 
-A standalone `ssm` CLI is included in [cmd/ssm](cmd/ssm) with `shell`, `exec`, `forward` and `ssh` commands:
+A standalone `ssm` binary lives in [cmd/ssm](cmd/ssm):
 
 ```bash
 go install github.com/bored-engineer/ssmsession/cmd/ssm@latest
@@ -47,49 +48,50 @@ go install github.com/bored-engineer/ssmsession/cmd/ssm@latest
 # Interactive shell or command
 ssm shell i-0123456789abcdef0
 
-# Non-interactive command with separate stderr and exit status
+# Non-interactive command with separate stderr and exit code
 ssm exec i-0123456789abcdef0 uname -a
 
-# Port forwarding (single or multiple -L specs)
+# Port forwarding (two-arg form or repeatable SSH-style -L specs)
 ssm forward i-0123456789abcdef0 8080 80
 ssm forward i-0123456789abcdef0 -L 8080:80 -L 5432:db.internal:5432
-
-# OpenSSH ProxyCommand (in ~/.ssh/config):
-#   Host i-* mi-*
-#       ProxyCommand ssm ssh %h %p
 ```
 
-Common flags such as `--profile`, `--region`, `--document`, `--reason`, `--param key=value`, `--fast` and `-v`/`--verbose` are accepted before or after the subcommand. Run `ssm help` for details.
+Use `ssm ssh` as an OpenSSH `ProxyCommand` in `~/.ssh/config`:
 
-## Targets
+```sshconfig
+Host i-* mi-*
+    ProxyCommand ssm ssh %h %p
+```
 
-| Node | Target |
-| --- | --- |
-| EC2 instance | `i-0123456789abcdef0` |
-| Hybrid-activated node | `mi-0123456789abcdef0` |
-| ECS container | `ecs:<cluster>_<task ID>_<runtime ID>`, for tasks started with ECS Exec enabled |
-
-The runtime ID of a container is returned by `ecs:DescribeTasks`.
+Common flags (`--profile`, `--region`, `--document`, `--reason`, `--param key=value`, `--fast`, `--reconnect-timeout`, `--close-timeout`, `-v`/`--verbose`) are accepted before or after the subcommand. Run `ssm help` or `ssm help <command>` for full usage.
 
 ## Features
 
-- Shells and interactive commands, with terminal resizing
-- Non-interactive commands, with separate stderr and exit status
-- Port forwarding to the node or a remote host, with many connections over one session
-- SSH, including to Windows
-- KMS encryption
-- Resuming sessions after the connection is lost
-- Custom session documents and parameters
+- Interactive shells and commands with terminal resizing
+- Non-interactive commands with separate stdout/stderr and exit codes
+- Multiplexed port forwarding to local or remote hosts
+- Direct SSH connections (including Windows)
+- KMS encryption (including random challenge encryption context)
+- Automatic session resume after connection drops
+- Custom SSM session documents and parameters
 
-Not supported are signals for non-interactive commands (cancelling the context ends the command), finding targets by
-tag, name or IP address, and replacing the plugin of the AWS CLI.
+**Not supported:** signals for non-interactive commands (cancelling the context ends the command), target lookup by tag/name/IP, and acting as a drop-in AWS CLI `session-manager-plugin`.
+
+## Targets
+
+| Node | Target format |
+| --- | --- |
+| EC2 instance | `i-0123456789abcdef0` |
+| Hybrid-activated node | `mi-0123456789abcdef0` |
+| ECS container | `ecs:<cluster>_<task ID>_<runtime ID>` (ECS Exec enabled) |
+
+Container runtime IDs are returned by `ecs:DescribeTasks`.
 
 ## IAM permissions
 
-`ssm:StartSession`, `ssm:ResumeSession` and `ssm:TerminateSession`, plus `kms:GenerateDataKey` if sessions are
-encrypted. Policies may also require `ssmmessages:OpenDataChannel`.
+Required actions: `ssm:StartSession`, `ssm:ResumeSession`, `ssm:TerminateSession`, plus `kms:GenerateDataKey` for KMS-encrypted sessions. Restrictive policies may also require `ssmmessages:OpenDataChannel`.
 
-The user agent of all requests includes `ssmsession/<version>`, for example to find them in CloudTrail.
+All requests include `ssmsession/<version>` in the user agent for CloudTrail auditing.
 
 ## Agent versions
 
@@ -99,61 +101,50 @@ The user agent of all requests includes `ssmsession/<version>`, for example to f
 | KMS encryption | 2.3.539.0 |
 | Interactive commands | 2.3.672.0 |
 | SSH | 2.3.672.0 |
-| Port forwarding, one connection at a time | 2.3.714.0 |
-| Port forwarding, many connections | 3.0.222.0 |
+| Port forwarding (single connection) | 2.3.714.0 |
+| Port forwarding (multiplexed) | 3.0.222.0 |
 | Port forwarding to a remote host | 3.1.1374.0 |
-| Non-interactive commands with `MergeOutput` | 3.0.1124.0 |
+| Non-interactive commands (`MergeOutput`) | 3.0.1124.0 |
 | Non-interactive commands | 3.1.1511.0 |
 
-Each minimum was tested, and the version before it does not work. The exception is 3.1.1260.0, which was not tested with
-remote hosts. The release notes of the agent list 2.3.668.0 for interactive commands and 3.1.1188.0 for remote hosts, but
-AWS rejects these versions.
-
-Tested on Amazon Linux 2 and 2023, Windows Server 2022 and ECS on Fargate, and weekly with the latest agent on Ubuntu,
-Windows and macOS nodes outside of EC2.
+Each minimum was verified against the preceding release (except 3.1.1260.0 for remote-host forwarding). Agent release notes list 2.3.668.0 for interactive commands and 3.1.1188.0 for remote hosts, but AWS rejects them. Tested on Amazon Linux 2/2023, Windows Server 2022, ECS on Fargate, and weekly against the latest agent on Ubuntu, Windows, and macOS.
 
 ## Limitations
 
-- Non-interactive commands have no stdin, and the agent treats their output as UTF-8: encode binary data.
-- Port forwarding has no half-close. The agent closes the destination once the client stops sending. If a local client
-  of `Forwarder.Serve` does so, the destination isn't told, but its output is forwarded until it closes the connection or
-  sends nothing for `ForwardInput.HalfCloseTimeout`, 5 seconds by default. Agents up to 3.0.196.0 disconnect it immediately.
-- Forwarded connections share the flow control of their session. If one is not read from, the others stall once about
-  4 MB of its data are waiting.
-- The agent does not say which connection it failed to establish, only that the next one it closes is likely to be it.
-  `ErrConnectionRefused` may be attributed to another connection that never received data, if the destination closes that
-  one at the same moment.
-- Agents up to 3.0.196.0 support one forwarded connection at a time. After an initial session to check the
-  protocol, each `Dial` starts a fresh SSM session so delayed output cannot reach the next connection.
-  `Forwarder.ID()` identifies the initial session. Newer agents multiplex connections over one session.
-- With these agents, connections use the `AWS-StartSSHSession` document, because `AWS-StartPortForwardingSession` doesn't
-  report when the destination closes the connection. The latter is still used if access to the former is denied, or if
-  `ForwardInput` has a `DocumentName` or `Parameters`. Set read deadlines in that case: reads otherwise block forever,
-  and later writes reach a new connection to the destination.
-- Check the error from `Close` when delivery matters. It reports unacknowledged writes and termination errors. Increase
-  `Options.CloseTimeout` if much data may be pending on a slow connection.
-  A stream ending with a known gap in its output reports an error matching `io.ErrUnexpectedEOF`.
-- In ECS tasks, the agent disappears without a message if the destination of an SSH session refuses the connection. The
-  client only gives up after about a minute, so set a read deadline on the connection.
-- On Windows, sessions started at the same time on one node may fail with "The user name or password is incorrect",
-  because the agent resets the password of `ssm-user` whenever a session starts. Start them one after another.
-- If a session ends while the client is disconnected, the remaining output and exit status are lost. This is reported
-  as `ErrEnded`.
-- Sessions send at most about 1 MB/s, like the official plugin. AWS did not enforce this when tested in December 2026, so
-  it can be changed with `Options.SendInterval`, for example to send as fast as possible:
-  `ssmsession.New(cfg, func(o *ssmsession.Options) { o.SendInterval = 0 })`. Receiving is limited to about the same rate
-  per session by the agent, which can't be changed by the client.
+**Commands**
+- Non-interactive commands have no stdin, and the agent treats output as UTF-8 (encode binary data, e.g. with base64).
+- On Linux and macOS, the agent splits non-interactive commands with shell-like quoting and runs them directly without a shell; wrap in `sh -c '...'` for pipes, redirects, or expansion. On Windows, commands run through PowerShell.
+
+**Port forwarding**
+- **No half-close:** the agent closes the destination as soon as the client stops sending. When a local client of `Forwarder.Serve` half-closes, output continues to be forwarded until the destination closes or stays idle for `ForwardInput.HalfCloseTimeout` (default `5s`; agents up to 3.0.196.0 disconnect immediately).
+- **Shared flow control:** multiplexed connections share session flow control; stalling reads on one connection pauses the others once ~4 MB is buffered.
+- **Connection refused attribution:** the agent reports dial errors out-of-band without a stream ID, so `ErrConnectionRefused` can be misattributed if another connection that never received data closes at the same instant.
+- **Legacy agents (≤ 3.0.196.0):** no multiplexing. After an initial probe session (`Forwarder.ID()`), each `Dial` opens a dedicated session using `AWS-StartSSHSession` (so remote closes are detected), falling back to `AWS-StartPortForwardingSession` if access is denied or a custom `DocumentName`/`Parameters` is set. Set read deadlines when using that fallback, as remote closes are not signaled.
+
+**Sessions & throughput**
+- **Delivery guarantees:** check the error returned by `Close` when delivery matters; it reports unacknowledged writes and termination errors. Increase `Options.CloseTimeout` on slow links. Streams ending with a known sequence gap return an error matching `io.ErrUnexpectedEOF`.
+- **Disconnects:** if a session ends while disconnected, unread output and exit status are lost and reported as `ErrEnded`.
+- **Rate limits:** outgoing data defaults to ~1 MB/s to match the official plugin. Disable it via `Options.SendInterval = 0` (or `ssm --fast`). Incoming throughput is capped at ~1 MB/s per session by the agent.
+
+**Platform quirks**
+- **ECS:** if an SSH destination refuses the connection, the agent exits silently and the client times out after ~1 minute; set a read deadline on the connection.
+- **Windows:** the agent resets the `ssm-user` password on every session start, so concurrent starts on the same node can fail with *"The user name or password is incorrect"*. Start Windows sessions sequentially.
 
 ## Testing
 
-`go test ./...` needs no AWS access. To test against a running Linux node, which starts sessions on it:
+Unit tests require no AWS access:
+
+```bash
+go test ./...
+```
+
+Live tests against a running Linux node:
 
 ```bash
 cd examples && SSM_TEST_TARGET=i-0123456789abcdef0 go test -v ./live
 ```
 
-Windows nodes and KMS encryption need the additional variables described in
-[examples/live/live_test.go](examples/live/live_test.go).
+See [examples/live/live_test.go](examples/live/live_test.go) for Windows and KMS test variables.
 
 ## License
 
