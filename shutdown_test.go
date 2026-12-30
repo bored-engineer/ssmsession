@@ -223,3 +223,73 @@ func TestForwardGreetingBeforeDialReturns(t *testing.T) {
 		}
 	}
 }
+
+// TestCloseReportsInputBehindResize loses a message that isn't input itself.
+// The agent acknowledges the input after it, but never processes it.
+func TestCloseReportsInputBehindResize(t *testing.T) {
+	t.Parallel()
+	srv, client, ctx := newClient(t, nil)
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Agent().SetRefuse(true) // only affects the next expected message
+	if err := sh.Resize(ctx, 80, 24); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sh.Write([]byte("input")); err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Close(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close = %v, want a flush timeout", err)
+	}
+}
+
+// TestForwardAfterSessionEnd uses connections after the shared session ended.
+func TestForwardAfterSessionEnd(t *testing.T) {
+	srv, f, l, ctx := forwardTo(t)
+	open, openDest := dialPair(t, ctx, f, l)
+	complete, completeDest := dialPair(t, ctx, f, l)
+	for _, dest := range []net.Conn{openDest, completeDest} {
+		if _, err := io.WriteString(dest, "reply"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = completeDest.Close()
+	if b, err := io.ReadAll(complete); err != nil || string(b) != "reply" {
+		t.Fatalf("ReadAll = %q, %v", b, err)
+	}
+	// Reading a part of it ensures that the rest is buffered.
+	if _, err := io.ReadFull(open, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	_ = l.Close()
+	refused, err := f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := refused.Read(make([]byte, 1)); !errors.Is(err, ssmsession.ErrConnectionRefused) {
+		t.Fatalf("Read = %v, want ErrConnectionRefused", err)
+	}
+
+	id := f.ID()
+	if _, err := srv.TerminateSession(ctx, &ssm.TerminateSessionInput{SessionId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	<-f.Done()
+	if n, err := open.Write([]byte("x")); n != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("Write = %d, %v, want io.ErrUnexpectedEOF", n, err)
+	}
+	if b, err := io.ReadAll(open); string(b) != "eply" || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("ReadAll = %q, %v, want the buffered reply and io.ErrUnexpectedEOF", b, err)
+	}
+	if _, err := complete.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("Read = %v from a complete connection, want io.EOF", err)
+	}
+	if _, err := refused.Read(make([]byte, 1)); !errors.Is(err, ssmsession.ErrConnectionRefused) {
+		t.Errorf("Read = %v, want ErrConnectionRefused", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Errorf("Close = %v without accepted writes", err)
+	}
+}

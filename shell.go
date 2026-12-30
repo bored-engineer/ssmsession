@@ -30,7 +30,8 @@ type ShellInput struct {
 	Target string
 	// Command is run instead of a login shell if set.
 	Command string
-	// Cols and Rows are the initial terminal size, if set.
+	// Cols and Rows are the initial terminal size, if set. Neither may exceed
+	// 65535.
 	Cols, Rows int
 	// DocumentName overrides the session document. It defaults to
 	// AWS-StartInteractiveCommand if Command is set, and otherwise to the
@@ -103,11 +104,13 @@ func (s *Shell) sendError(err error) error {
 	return s.closeError(err)
 }
 
+// validSize rejects sizes that the agent would truncate to 16 bits.
 func validSize(cols, rows int) bool {
-	return cols > 0 && rows > 0 && uint64(cols) <= math.MaxUint32 && uint64(rows) <= math.MaxUint32
+	return cols > 0 && rows > 0 && cols <= math.MaxUint16 && rows <= math.MaxUint16
 }
 
-// Resize sets the size of the remote terminal.
+// Resize sets the size of the remote terminal. Neither dimension may exceed
+// 65535.
 func (s *Shell) Resize(ctx context.Context, cols, rows int) error {
 	if !validSize(cols, rows) {
 		return fmt.Errorf("ssmsession: invalid terminal size %dx%d", cols, rows)

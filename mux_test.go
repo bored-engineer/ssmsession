@@ -130,3 +130,102 @@ func TestMuxCloseWaitsForWrite(t *testing.T) {
 		t.Errorf("Write after Close = %d, %v", n, err)
 	}
 }
+
+// TestMuxOpenTimeout stalls the session until smux gives up opening a stream,
+// which doesn't remove its SYN from the queue.
+func TestMuxOpenTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits 30s for smux")
+	}
+	// Another Dial may still be waiting when the session recovers. The late SYN
+	// can't be told apart from its own then, and is sent.
+	for name, concurrent := range map[string]bool{"alone": false, "concurrent": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			accepted := make(chan net.Conn, 4)
+			go func() {
+				for {
+					conn, err := l.Accept()
+					if err != nil {
+						return
+					}
+					accepted <- conn
+				}
+			}()
+			srv := fakessm.New()
+			defer srv.Close()
+			srv.SessionType, srv.Properties = message.Port, fakessm.PortProperties
+			srv.Handler = fakessm.Mux(l.Addr().String())
+			client := New(aws.Config{}, func(o *Options) { o.SSM, o.KMS = srv, srv })
+			f, err := client.Forward(t.Context(), &ForwardInput{Target: "i-1", Port: 80})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+
+			f.mux.conn.writing <- struct{}{} // as a stalled Write does
+			second := make(chan net.Conn, 1)
+			if concurrent {
+				go func() {
+					time.Sleep(5 * time.Second)
+					conn, err := f.Dial(t.Context())
+					if err != nil {
+						t.Errorf("concurrent Dial = %v", err)
+					}
+					second <- conn
+				}()
+			}
+			_, err = f.Dial(t.Context())
+			<-f.mux.conn.writing
+			if !errors.Is(err, smux.ErrTimeout) {
+				t.Fatalf("Dial = %v, want a timeout", err)
+			}
+
+			conn := net.Conn(nil)
+			if concurrent {
+				conn = <-second
+			} else if conn, err = f.Dial(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if conn == nil {
+				return
+			}
+			defer conn.Close()
+			if _, err := conn.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			// Only the connection that was returned may stay open.
+			used := 0
+			for {
+				var dest net.Conn
+				select {
+				case dest = <-accepted:
+				case <-time.After(time.Second):
+				}
+				if dest == nil {
+					break
+				}
+				defer dest.Close()
+				_ = dest.SetReadDeadline(time.Now().Add(5 * time.Second))
+				if n, err := dest.Read(make([]byte, 1)); n == 1 {
+					used++
+				} else if err != io.EOF {
+					t.Errorf("Read = %v from an abandoned connection, want io.EOF", err)
+				}
+			}
+			if used != 1 {
+				t.Errorf("%d connections were used, want 1", used)
+			}
+			f.mux.conn.mu.Lock()
+			defer f.mux.conn.mu.Unlock()
+			if n := len(f.mux.conn.unclaimed); n != 0 {
+				t.Errorf("%d streams are still unclaimed", n)
+			}
+		})
+	}
+}

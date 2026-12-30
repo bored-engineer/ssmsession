@@ -156,6 +156,7 @@ type Channel struct {
 	mu        sync.Mutex
 	transport Transport // nil while disconnected
 	nextSeq   int64
+	outputEnd int64      // one more than the last sequence number with Output
 	noInput   bool       // CloseInput was called
 	unacked   []*pending // ordered by seq
 	acked     chan struct{}
@@ -373,6 +374,9 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 	}
 	c.unacked = append(c.unacked, &pending{seq: c.nextSeq, id: id, typ: typ, frame: frame, first: now, last: now})
 	c.nextSeq++
+	if typ == message.Output {
+		c.outputEnd = c.nextSeq
+	}
 	t := c.transport
 	c.mu.Unlock()
 
@@ -422,16 +426,12 @@ func (c *Channel) writeData(t Transport, frame []byte) {
 }
 
 // PendingOutput reports whether delivery of any user data is still unconfirmed.
-// A remote close may legitimately race the ACK for a termination flag.
+// The agent acknowledges messages that arrive out of order, but only processes
+// them after all earlier ones, whatever their type. A remote close may legitimately race the ACK for a termination flag.
 func (c *Channel) PendingOutput() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, p := range c.unacked {
-		if p.typ == message.Output {
-			return true
-		}
-	}
-	return false
+	return len(c.unacked) > 0 && c.unacked[0].seq < c.outputEnd
 }
 
 // Flush blocks until the agent acknowledged every message sent so far.

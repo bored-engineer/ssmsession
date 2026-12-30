@@ -18,6 +18,14 @@ import (
 // reporting the exit status of the command.
 var ErrNoExitStatus = errors.New("ssmsession: command ended without an exit status")
 
+// The agent normally ends the session right after reporting the exit status. If
+// it could not start the command, it reports a failure first and the reason on
+// stderr a second later.
+const (
+	exitGrace    = 250 * time.Millisecond
+	failureGrace = 3 * time.Second
+)
+
 // ExitError is returned by [Cmd.Run] if the command exits unsuccessfully.
 type ExitError struct {
 	Code int
@@ -97,11 +105,14 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 		return err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
-	exited := false
+	var exit *ExitError // set once the exit status is known
 	defer func() {
 		stop()
 		closeErr := s.Close()
-		if exited && closeErr != nil {
+		if closeErr == nil {
+			return // err must remain an *ExitError
+		}
+		if exit != nil {
 			// The command is done, so this doesn't change its result.
 			c.client.opts.Logger.Warn("closing session", "session_id", s.id, "error", closeErr)
 			return
@@ -109,9 +120,31 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 		err = errors.Join(err, closeErr)
 	}()
 
+	result := func() error {
+		if exit.Code != 0 {
+			return exit
+		}
+		return nil
+	}
+	receive := func() (message.PayloadType, []byte, error) {
+		if exit == nil {
+			return s.ch.Receive(ctx)
+		}
+		// Don't wait indefinitely for a lost channel_closed.
+		grace := exitGrace
+		if exit.Code != 0 {
+			grace = failureGrace
+		}
+		ctx, cancel := context.WithTimeout(ctx, grace)
+		defer cancel()
+		return s.ch.Receive(ctx)
+	}
 	for {
-		typ, data, err := s.ch.Receive(ctx)
-		if ctx.Err() != nil {
+		typ, data, err := receive()
+		if exit != nil && err != nil {
+			return result()
+		}
+		if ctx.Err() != nil && exit == nil {
 			return ctx.Err()
 		}
 		if err == io.EOF {
@@ -132,25 +165,20 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 		case message.StdErr:
 			w = c.Stderr
 		case message.ExitCode:
+			if exit != nil {
+				continue
+			}
 			code, err := parseExitCode(data)
 			if err != nil {
 				return err
 			}
-			exited = true
-			// Exit status follows all output. Give the agent a chance to finish
-			// normally, but don't wait indefinitely for a lost channel_closed.
-			select {
-			case <-s.Done():
-			case <-ctx.Done():
-			case <-time.After(250 * time.Millisecond):
-			}
-			if code != 0 {
-				return &ExitError{Code: code}
-			}
-			return nil
+			exit = &ExitError{Code: code}
 		}
 		if w != nil {
 			if _, err := w.Write(data); err != nil {
+				if exit != nil && exit.Code != 0 {
+					return exit
+				}
 				return err
 			}
 		}

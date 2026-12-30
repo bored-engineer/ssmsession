@@ -127,13 +127,22 @@ func shell(ctx context.Context, client *ssmsession.Client, target, command strin
 	return err
 }
 
-// pipe connects the standard streams to rw until the remote side ends it.
-// inputEnded is called at the end of the standard input.
+// pipe connects the standard streams to rw until the remote side ends it or the
+// input can't be copied. inputEnded is called at the end of the standard input.
 func pipe(ctx context.Context, rw io.ReadWriteCloser, inputEnded func()) error {
+	inc := make(chan error, 1)
 	go func() {
-		if _, err := io.Copy(rw, os.Stdin); err == nil {
+		_, err := io.Copy(rw, os.Stdin)
+		if err == nil {
 			inputEnded()
+			return
 		}
+		// Input can't be sent after the remote side ended the session, but there
+		// may be more output to copy.
+		if s, ok := rw.(interface{ Err() error }); ok && s.Err() != nil {
+			return
+		}
+		inc <- fmt.Errorf("copying input: %w", err)
 	}()
 	errc := make(chan error, 1)
 	go func() {
@@ -143,15 +152,15 @@ func pipe(ctx context.Context, rw io.ReadWriteCloser, inputEnded func()) error {
 	var err error
 	select {
 	case err = <-errc:
+	case err = <-inc:
 	case <-ctx.Done():
 	}
 	return errors.Join(err, rw.Close())
 }
 
-func forward(ctx context.Context, client *ssmsession.Client, target, local, remote string) error {
+func forward(ctx context.Context, client *ssmsession.Client, target, local, remote string) (err error) {
 	host, portStr := "", remote
 	if strings.Contains(remote, ":") {
-		var err error
 		if host, portStr, err = net.SplitHostPort(remote); err != nil {
 			return err
 		}
@@ -164,7 +173,8 @@ func forward(ctx context.Context, client *ssmsession.Client, target, local, remo
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	// This reports data that could not be delivered.
+	defer func() { err = errors.Join(err, f.Close()) }()
 	l, err := net.Listen("tcp", local)
 	if err != nil {
 		return err

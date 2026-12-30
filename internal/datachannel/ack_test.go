@@ -12,9 +12,10 @@ import (
 func TestAckMustMatchPendingInput(t *testing.T) {
 	id := uuid.New()
 	c := &Channel{
-		unacked: []*pending{{seq: 0, id: id, typ: message.Output, last: time.Now()}},
-		acked:   make(chan struct{}),
-		rto:     newRTOEstimator(),
+		unacked:   []*pending{{seq: 0, id: id, typ: message.Output, last: time.Now()}},
+		acked:     make(chan struct{}),
+		outputEnd: 1,
+		rto:       newRTOEstimator(),
 	}
 	deliver := func(payload string) {
 		t.Helper()

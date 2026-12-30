@@ -657,6 +657,31 @@ func TestCommandExitedWithoutTermination(t *testing.T) {
 	}
 }
 
+// TestCommandStartFailure mirrors how the agent reports that it could not start
+// a command: the exit status comes first, and the reason a second later.
+func TestCommandStartFailure(t *testing.T) {
+	t.Parallel()
+	const reason = "could not start command"
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		s.SessionType = message.NonInteractiveCommands
+		s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+			a.Send(message.ExitCode, []byte("EXIT_CODE: 1"))
+			select {
+			case <-time.After(time.Second):
+				a.Send(message.StdErr, []byte(reason))
+			case <-ctx.Done():
+			}
+			return ""
+		}
+	})
+	_, err := client.Command(target, "x").Output(ctx)
+	// The documentation promises this type, not just an error wrapping it.
+	exit, ok := err.(*ssmsession.ExitError)
+	if !ok || exit.Code != 1 || string(exit.Stderr) != reason {
+		t.Errorf("Output = %#v, want exit status 1 with stderr %q", err, reason)
+	}
+}
+
 func TestShellEnded(t *testing.T) {
 	_, client, ctx := newClient(t, func(s *fakessm.Server) {
 		s.SessionType = message.InteractiveCommands
@@ -1256,7 +1281,7 @@ func TestCommandLostChannelClosed(t *testing.T) {
 			return [][]byte{b}
 		}
 	})
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := client.Command(target, "x").Output(ctx)
 	var exit *ssmsession.ExitError
@@ -1275,6 +1300,9 @@ func TestInvalidSessionInputs(t *testing.T) {
 	if _, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Cols: -1, Rows: 24}); err == nil {
 		t.Error("accepted negative width")
 	}
+	if _, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target, Cols: 65536, Rows: 24}); err == nil {
+		t.Error("accepted a width that the agent truncates to zero")
+	}
 	if len(srv.Started) != 0 {
 		t.Fatal("started sessions with invalid arguments")
 	}
@@ -1285,6 +1313,12 @@ func TestInvalidSessionInputs(t *testing.T) {
 	defer sh.Close()
 	if err := sh.Resize(ctx, 80, -1); err == nil {
 		t.Error("accepted negative height")
+	}
+	if err := sh.Resize(ctx, 80, 65536); err == nil {
+		t.Error("accepted a height that the agent truncates to zero")
+	}
+	if err := sh.Resize(ctx, 65535, 65535); err != nil {
+		t.Errorf("Resize = %v for the largest size", err)
 	}
 }
 
