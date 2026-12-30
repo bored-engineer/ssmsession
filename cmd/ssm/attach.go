@@ -142,7 +142,11 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 	}
 
 	if sessionID == "" {
-		sessionID = firstNonEmpty(jSessionID, os.Getenv("SSM_SESSION_ID"))
+		if streamURL != "" {
+			sessionID = jSessionID
+		} else {
+			sessionID = firstNonEmpty(jSessionID, os.Getenv("SSM_SESSION_ID"))
+		}
 	}
 	if streamURL == "" {
 		streamURL = firstNonEmpty(jStreamURL, os.Getenv("SSM_STREAM_URL"))

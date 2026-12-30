@@ -625,3 +625,97 @@ func TestMalformedFrameDoesNotStopVerification(t *testing.T) {
 		}
 	})
 }
+
+type scriptedTransport struct {
+	frames [][]byte
+	idx    int
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (t *scriptedTransport) Read(ctx context.Context) ([]byte, error) {
+	if t.idx < len(t.frames) {
+		f := t.frames[t.idx]
+		t.idx++
+		return f, nil
+	}
+	select {
+	case <-t.closed:
+		return nil, io.EOF
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (t *scriptedTransport) Write(context.Context, []byte) error { return nil }
+func (t *scriptedTransport) Ping(context.Context) error          { return nil }
+func (t *scriptedTransport) Close() error {
+	t.once.Do(func() { close(t.closed) })
+	return nil
+}
+
+func mustFrame(t *testing.T, seq int64, typ message.PayloadType, payload []byte) []byte {
+	t.Helper()
+	b, err := (&message.Message{
+		Type:           message.OutputStreamData,
+		SchemaVersion:  1,
+		CreatedDate:    time.Now(),
+		SequenceNumber: seq,
+		PayloadType:    typ,
+		Payload:        payload,
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestHandshakePreReadyOutputFloodDoesNotDeadlock(t *testing.T) {
+	frames := make([][]byte, 0, 1105)
+	var seq int64
+	frames = append(frames, mustFrame(t, seq, message.HandshakeRequest, []byte(
+		`{"AgentVersion":"3.3.0.0","RequestedClientActions":[{"ActionType":"SessionType","ActionParameters":{"SessionType":"Standard_Stream"}}]}`,
+	)))
+	seq++
+	for range 1100 {
+		frames = append(frames, mustFrame(t, seq, message.Output, []byte("pre-ready")))
+		seq++
+	}
+	frames = append(frames, mustFrame(t, seq, message.HandshakeComplete, []byte(`{"CustomerMessage":"ok"}`)))
+	seq++
+	frames = append(frames, mustFrame(t, seq, message.Output, []byte("real-data")))
+
+	tr := &scriptedTransport{frames: frames, closed: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ch, err := datachannel.Open(ctx, datachannel.Config{
+		Connect: func(context.Context, bool) (datachannel.Transport, error) { return tr, nil },
+	})
+	if err != nil {
+		t.Fatalf("Open = %v", err)
+	}
+	defer ch.Close()
+	_, data, err := ch.Receive(ctx)
+	if err != nil || string(data) != "real-data" {
+		t.Fatalf("Receive = %q, %v, want real-data", data, err)
+	}
+}
+
+func TestHandshakeCompleteRequiresEncryptionChallenge(t *testing.T) {
+	frames := [][]byte{
+		mustFrame(t, 0, message.HandshakeRequest, []byte(
+			`{"AgentVersion":"3.3.0.0","RequestedClientActions":[{"ActionType":"SessionType","ActionParameters":{"SessionType":"Standard_Stream"}},{"ActionType":"KMSEncryption","ActionParameters":{"KMSKeyId":"key-1"}}]}`,
+		)),
+		mustFrame(t, 1, message.HandshakeComplete, []byte(`{}`)),
+	}
+	tr := &scriptedTransport{frames: frames, closed: make(chan struct{})}
+	_, err := datachannel.Open(t.Context(), datachannel.Config{
+		Connect: func(context.Context, bool) (datachannel.Transport, error) { return tr, nil },
+		DataKey: func(context.Context, string, string) ([]byte, []byte, error) {
+			return make([]byte, 64), []byte("ct"), nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "without encryption challenge") {
+		t.Fatalf("Open = %v, want missing encryption challenge error", err)
+	}
+}

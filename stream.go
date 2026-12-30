@@ -53,6 +53,9 @@ type SSHInput struct {
 // plain byte stream, suitable for ssh.NewClientConn or as an OpenSSH
 // ProxyCommand.
 func (c *Client) DialSSH(ctx context.Context, in *SSHInput) (*Conn, error) {
+	if in == nil {
+		return nil, errors.New("ssmsession: SSHInput is required")
+	}
 	port, document := in.Port, in.DocumentName
 	if port == 0 {
 		port = 22

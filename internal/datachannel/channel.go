@@ -170,6 +170,7 @@ type Channel struct {
 	reorder      map[int64]*message.Message
 	seen         int64 // one more than the highest sequence number received
 	sawHandshake bool
+	sawChallenge bool
 	isReady      bool
 
 	done   chan struct{}
@@ -940,9 +941,10 @@ func (c *Channel) process(m *message.Message) error {
 		c.sawHandshake = true
 		return c.handleHandshakeRequest(m.Payload)
 	case message.EncChallengeRequest:
-		if c.isReady {
+		if c.isReady || c.sawChallenge {
 			return nil
 		}
+		c.sawChallenge = true
 		return c.handleChallenge(m.Payload)
 	case message.HandshakeComplete:
 		if c.isReady {
@@ -955,8 +957,17 @@ func (c *Channel) process(m *message.Message) error {
 		if c.handshake.SessionType == "" {
 			return errors.New("datachannel: the agent did not report a session type")
 		}
+		if c.handshake.Encrypted && !c.sawChallenge {
+			return errors.New("datachannel: handshake completed without encryption challenge")
+		}
 		c.handshake.CustomerMessage = complete.CustomerMessage
 		c.setReady()
+		return nil
+	}
+
+	if c.sawHandshake && !c.isReady {
+		// Ignore data frames sent before HandshakeComplete so a misbehaving
+		// peer cannot fill c.recv and deadlock Open.
 		return nil
 	}
 
@@ -1064,6 +1075,9 @@ func (c *Channel) setSessionType(params json.RawMessage) error {
 }
 
 func (c *Channel) setupEncryption(params json.RawMessage) (any, error) {
+	if c.handshake.Encrypted {
+		return nil, errors.New("duplicate KMS encryption action")
+	}
 	if c.cfg.DataKey == nil {
 		return nil, errors.New("the session requires KMS encryption but no KMS client is configured")
 	}

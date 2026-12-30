@@ -56,6 +56,9 @@ type Shell struct {
 
 // Shell starts an interactive session.
 func (c *Client) Shell(ctx context.Context, in *ShellInput) (*Shell, error) {
+	if in == nil {
+		return nil, errors.New("ssmsession: ShellInput is required")
+	}
 	if (in.Cols != 0 || in.Rows != 0) && !validSize(in.Cols, in.Rows) {
 		return nil, fmt.Errorf("ssmsession: invalid terminal size %dx%d", in.Cols, in.Rows)
 	}

@@ -507,9 +507,10 @@ func TestAttachPresignedZeroCredsEndToEnd(t *testing.T) {
 	u.RawQuery = q.Encode()
 
 	// Exercise the real production zero-credential path (newClient == nil),
-	// and verify stale invalid SSM_SESSION_JSON is ignored when --url/--token are given.
+	// and verify stale SSM_SESSION_JSON / SSM_SESSION_ID are ignored when --url/--token are given.
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	t.Setenv("SSM_SESSION_JSON", "{invalid")
+	t.Setenv("SSM_SESSION_ID", "stale-env-id")
 	var stdout, stderr bytes.Buffer
 	a := &app{
 		stdin:  strings.NewReader("whoami\x04"),

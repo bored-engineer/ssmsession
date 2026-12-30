@@ -303,6 +303,15 @@ func TestAttachForwardRejectsNonMuxAgent(t *testing.T) {
 
 func TestAttachValidation(t *testing.T) {
 	noCreds := ssmsession.New(aws.Config{})
+	if _, err := noCreds.Shell(t.Context(), nil); err == nil {
+		t.Error("expected error for nil ShellInput")
+	}
+	if _, err := noCreds.Forward(t.Context(), nil); err == nil {
+		t.Error("expected error for nil ForwardInput")
+	}
+	if _, err := noCreds.DialSSH(t.Context(), nil); err == nil {
+		t.Error("expected error for nil SSHInput")
+	}
 	if _, err := noCreds.AttachShell(t.Context(), nil); err == nil {
 		t.Error("expected error for nil AttachInput")
 	}

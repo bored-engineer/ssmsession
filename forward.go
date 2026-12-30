@@ -79,6 +79,9 @@ type Forwarder struct {
 // and AWS requires 3.1.1374.0 or later if Host is set. The destination is not contacted
 // until the first connection, except by agents without multiplexing.
 func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, error) {
+	if in == nil {
+		return nil, errors.New("ssmsession: ForwardInput is required")
+	}
 	if in.Port < 1 || in.Port > 65535 {
 		return nil, fmt.Errorf("ssmsession: invalid port %d", in.Port)
 	}
@@ -968,6 +971,9 @@ func (c *muxConn) streamWriteError(err error) error {
 }
 
 func (c *muxConn) Write(p []byte) (int, error) {
+	if c.closed.Load() || c.f.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	n, err := c.writer.Write(p)
 	if err != nil && (c.closed.Load() || c.f.closed.Load()) {
 		err = net.ErrClosed
