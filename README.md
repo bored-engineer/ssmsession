@@ -35,7 +35,31 @@ conn, err = client.DialSSH(ctx, &ssmsession.SSHInput{Target: "i-0123456789abcdef
 sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: "i-0123456789abcdef0", Cols: 80, Rows: 24})
 ```
 
-[examples/ssm](examples/ssm/main.go) is a small CLI with `shell`, `exec`, `forward` and `ssh` commands.
+## CLI
+
+A standalone `ssm` CLI is included in [cmd/ssm](cmd/ssm) with `shell`, `exec`, `forward` and `ssh` commands:
+
+```bash
+go install github.com/bored-engineer/ssmsession/cmd/ssm@latest
+```
+
+```bash
+# Interactive shell or command
+ssm shell i-0123456789abcdef0
+
+# Non-interactive command with separate stderr and exit status
+ssm exec i-0123456789abcdef0 uname -a
+
+# Port forwarding (single or multiple -L specs)
+ssm forward i-0123456789abcdef0 8080 80
+ssm forward -L 8080:80 -L 5432:db.internal:5432 i-0123456789abcdef0
+
+# OpenSSH ProxyCommand (in ~/.ssh/config):
+#   Host i-* mi-*
+#       ProxyCommand ssm ssh %h %p
+```
+
+Common flags such as `-profile`, `-region`, `-document`, `-reason`, `-param key=value`, `-fast` and `-v` are accepted before or after the subcommand. Run `ssm help` for details.
 
 ## Targets
 

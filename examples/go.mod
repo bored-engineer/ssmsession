@@ -8,7 +8,6 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.4
 	github.com/aws/aws-sdk-go-v2/service/kms v1.66.1
 	github.com/bored-engineer/ssmsession v0.0.0-00010101000000-000000000000
-	golang.org/x/term v0.49.0
 )
 
 require (
@@ -29,5 +28,4 @@ require (
 	github.com/coder/websocket v1.8.17 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/xtaci/smux v1.5.50 // indirect
-	golang.org/x/sys v0.51.0 // indirect
 )
