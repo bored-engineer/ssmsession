@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,6 +23,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/smithy-go"
@@ -1375,4 +1380,45 @@ func TestDialSSHOmittedProperties(t *testing.T) {
 	}
 	defer conn.Close()
 	checkEcho(t, conn, 64)
+}
+
+// The endpoint may only be trusted because of AWS_CA_BUNDLE, which the SDK
+// applies to the client of the config.
+func TestWebsocketUsesTransportOfConfig(t *testing.T) {
+	t.Parallel()
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.Handler = fakessm.Echo
+	started, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("i-1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := url.Parse(aws.ToString(started.StreamUrl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.Scheme = "http"
+	proxy := httptest.NewUnstartedServer(httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: backend.Host}))
+	proxy.EnableHTTP2 = true // must not be negotiated for websockets
+	proxy.StartTLS()
+	defer proxy.Close()
+	stream := *backend
+	stream.Scheme, stream.Host = "wss", proxy.Listener.Addr().String()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(proxy.Certificate())
+	cfg := aws.Config{
+		Region: "us-east-1",
+		HTTPClient: awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: roots}
+		}),
+	}
+	client := ssmsession.New(cfg, func(o *ssmsession.Options) { o.SSM, o.ReconnectTimeout = srv, 2*time.Second })
+	sh, err := client.AttachShell(t.Context(), &ssmsession.AttachInput{StreamURL: stream.String(), TokenValue: aws.ToString(started.TokenValue)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Close(); err != nil {
+		t.Error(err)
+	}
 }

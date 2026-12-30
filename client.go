@@ -30,6 +30,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
@@ -68,7 +69,10 @@ type Options struct {
 	// only used by sessions that have KMS encryption enabled.
 	SSM SSMAPI
 	KMS KMSAPI
-	// HTTPClient is used to open websockets.
+	// HTTPClient is used to open websockets. It defaults to one with the
+	// transport of the [aws.Config], if that has the client of the SDK, for
+	// example because AWS_CA_BUNDLE is set. Otherwise it is
+	// [http.DefaultClient].
 	HTTPClient *http.Client
 	// Logger receives diagnostics. It defaults to discarding them.
 	Logger *slog.Logger
@@ -114,6 +118,11 @@ func New(cfg aws.Config, optFns ...func(*Options)) *Client {
 	}
 	if opts.KMS == nil {
 		opts.KMS = kms.NewFromConfig(cfg)
+	}
+	if opts.HTTPClient == nil {
+		if sdk, ok := cfg.HTTPClient.(*awshttp.BuildableClient); ok {
+			opts.HTTPClient = &http.Client{Transport: sdk.GetTransport()}
+		}
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
