@@ -59,7 +59,9 @@ type Cmd struct {
 	MergeOutput bool
 	// DocumentName defaults to AWS-StartNonInteractiveCommand.
 	DocumentName string
-	// Parameters are additional document parameters.
+	// Parameters are additional document parameters. If supplied, command must match
+	// Command and separateOutputStream must match the inverse of MergeOutput.
+	// Each must contain exactly one value.
 	Parameters map[string][]string
 	// Reason is recorded in the session history.
 	Reason string
@@ -80,9 +82,15 @@ func (c *Cmd) Run(ctx context.Context) (err error) {
 	if document == "" {
 		document = documentNonInteractive
 	}
-	params := withParameter(maps.Clone(c.Parameters), "command", c.Command)
-	if !c.MergeOutput {
-		params = withParameter(params, "separateOutputStream", "true")
+	params := maps.Clone(c.Parameters)
+	if err := setParameter(&params, "command", c.Command); err != nil {
+		return err
+	}
+	// Legacy documents may not accept this parameter at all.
+	if _, supplied := params["separateOutputStream"]; supplied || !c.MergeOutput {
+		if err := setParameter(&params, "separateOutputStream", strconv.FormatBool(!c.MergeOutput)); err != nil {
+			return err
+		}
 	}
 	s, err := c.client.start(ctx, startInput(c.Target, document, c.Reason, params), message.NonInteractiveCommands)
 	if err != nil {

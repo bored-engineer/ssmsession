@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -125,6 +126,7 @@ type payload struct {
 
 type pending struct {
 	seq      int64
+	id       uuid.UUID
 	typ      message.PayloadType
 	frame    []byte
 	first    time.Time // first transmission on the current transport
@@ -148,7 +150,7 @@ type Channel struct {
 	ready     chan struct{} // closed once handshake is final
 	handshake Handshake
 
-	sendMu   chan struct{} // serializes sequence number assignment
+	sendMu   chan struct{} // serializes new data, replay and retries
 	lastSend time.Time     // guarded by sendMu
 
 	mu        sync.Mutex
@@ -202,7 +204,6 @@ func Open(ctx context.Context, cfg Config) (*Channel, error) {
 	}
 	c.ctx, c.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	c.wg.Go(c.run)
-	c.wg.Go(c.resendLoop)
 
 	select {
 	case <-c.ready:
@@ -311,23 +312,26 @@ func (c *Channel) SendFlag(ctx context.Context, flag message.FlagValue) error {
 // too many messages are unacknowledged. An error of ctx means that the payload
 // was not queued. Success does not imply delivery, see [Channel.Flush].
 func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte) error {
-	select {
-	case c.sendMu <- struct{}{}:
-	case <-c.done:
-		return c.err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	unlock := func() { <-c.sendMu }
-	if err := c.waitUnacked(ctx, window-1); err != nil {
-		unlock()
-		return err
-	}
-	if wait := c.cfg.SendInterval - time.Since(c.lastSend); wait > 0 {
-		if err := c.sleep(ctx, wait); err != nil {
-			unlock()
+	// A full window may need a retransmission to make progress. Release
+	// sendMu before waiting and recheck the window when we get it back.
+	for {
+		if err := c.lockSend(ctx); err != nil {
 			return err
 		}
+		c.mu.Lock()
+		full := len(c.unacked) >= window
+		c.mu.Unlock()
+		if !full {
+			break
+		}
+		c.unlockSend()
+		if err := c.waitUnacked(ctx, window-1); err != nil {
+			return err
+		}
+	}
+	if err := c.pace(ctx); err != nil {
+		c.unlockSend()
+		return err
 	}
 
 	c.mu.Lock()
@@ -335,21 +339,22 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 		data = c.cipher.seal(data)
 	}
 	now := time.Now()
+	id := uuid.New()
 	frame, err := (&message.Message{
 		Type:           message.InputStreamData,
 		SchemaVersion:  1,
 		CreatedDate:    now,
 		SequenceNumber: c.nextSeq,
-		ID:             uuid.New(),
+		ID:             id,
 		PayloadType:    typ,
 		Payload:        data,
 	}).MarshalBinary()
 	if err != nil {
 		c.mu.Unlock()
-		unlock()
+		c.unlockSend()
 		return err
 	}
-	c.unacked = append(c.unacked, &pending{seq: c.nextSeq, typ: typ, frame: frame, first: now, last: now})
+	c.unacked = append(c.unacked, &pending{seq: c.nextSeq, id: id, typ: typ, frame: frame, first: now, last: now})
 	c.nextSeq++
 	t := c.transport
 	c.mu.Unlock()
@@ -360,15 +365,43 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 	written := make(chan struct{})
 	go func() {
 		defer close(written)
-		defer unlock()
-		c.write(t, frame)
-		c.lastSend = time.Now()
+		defer c.unlockSend()
+		c.writeData(t, frame)
 	}()
 	select {
 	case <-written:
 	case <-ctx.Done():
 	}
 	return nil
+}
+
+func (c *Channel) lockSend(ctx context.Context) error {
+	select {
+	case c.sendMu <- struct{}{}:
+		return nil
+	case <-c.done:
+		return c.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Channel) unlockSend() { <-c.sendMu }
+
+// pace and writeData run under sendMu. Acknowledgements bypass both.
+func (c *Channel) pace(ctx context.Context) error {
+	if err := c.Err(); err != nil {
+		return err
+	}
+	if wait := time.Until(c.lastSend.Add(c.cfg.SendInterval)); wait > 0 {
+		return c.sleep(ctx, wait)
+	}
+	return ctx.Err()
+}
+
+func (c *Channel) writeData(t Transport, frame []byte) {
+	c.write(t, frame)
+	c.lastSend = time.Now()
 }
 
 // PendingOutput reports whether delivery of any user data is still unconfirmed.
@@ -494,17 +527,13 @@ func (c *Channel) run() {
 
 // serve reads from t until it fails or the channel is done.
 func (c *Channel) serve(t Transport, resumed bool) (received bool, err error) {
-	// Publish the transport together with a snapshot of everything the agent
-	// may have missed, later messages are written by Send itself.
+	// Hold sendMu until replay finishes so new sends cannot overtake it.
+	if err := c.lockSend(c.ctx); err != nil {
+		return false, err
+	}
 	c.mu.Lock()
 	c.transport = t
-	now := time.Now()
-	missed := make([][]byte, len(c.unacked))
-	for i, p := range c.unacked {
-		p.first, p.last = now, now
-		p.attempts++
-		missed[i] = p.frame
-	}
+	missed := slices.Clone(c.unacked)
 	c.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -518,12 +547,9 @@ func (c *Channel) serve(t Transport, resumed bool) (received bool, err error) {
 		wg.Wait()
 	}()
 	wg.Go(func() {
-		for _, frame := range missed {
-			if ctx.Err() != nil {
-				return
-			}
-			c.write(t, frame)
-		}
+		c.replay(ctx, t, missed)
+		c.unlockSend()
+		c.resendLoop(ctx, t)
 	})
 	wg.Go(func() { c.pingLoop(ctx, t) })
 	if resumed && c.cfg.Verify != nil {
@@ -628,40 +654,80 @@ func (c *Channel) verifyLoop(ctx context.Context, activity uint64) {
 	}
 }
 
+// replay starts each message's timeout when it is sent on the new
+// transport. An acknowledgement may arrive while waiting for its turn.
+func (c *Channel) replay(ctx context.Context, t Transport, missed []*pending) {
+	for _, p := range missed {
+		if c.pace(ctx) != nil {
+			return
+		}
+		c.mu.Lock()
+		if !slices.Contains(c.unacked, p) {
+			c.mu.Unlock()
+			continue
+		}
+		now := time.Now()
+		p.first, p.last = now, now
+		p.attempts++
+		c.mu.Unlock()
+		c.writeData(t, p.frame)
+	}
+}
+
 // resendLoop retransmits the oldest unacknowledged message. The receiver
 // buffers and acknowledges messages that arrive out of order, so any message
 // that is really missing eventually becomes the oldest.
-func (c *Channel) resendLoop() {
+func (c *Channel) resendLoop(ctx context.Context, t Transport) {
 	ticker := time.NewTicker(resendTick)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-c.done:
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 		// Acknowledgements are not seen while waiting for the consumer.
-		if c.blocked.Load() {
-			continue
-		}
-		now := time.Now()
 		c.mu.Lock()
-		if c.transport == nil || len(c.unacked) == 0 || now.Sub(c.unacked[0].last) < c.rto.timeout {
-			c.mu.Unlock()
+		due := c.retryDue()
+		c.mu.Unlock()
+		if !due {
 			continue
 		}
-		p, t := c.unacked[0], c.transport
-		expired := now.Sub(p.first) > c.cfg.ResendTimeout
-		p.last = now
-		p.attempts++
-		c.rto.backoff()
-		c.mu.Unlock()
-		if expired {
-			c.finish(ErrUnacknowledged, "")
+		if c.lockSend(ctx) != nil {
 			return
 		}
-		c.write(t, p.frame)
+		c.resend(ctx, t)
+		c.unlockSend()
 	}
+}
+
+// retryDue is called with mu held.
+func (c *Channel) retryDue() bool {
+	return !c.blocked.Load() && len(c.unacked) > 0 && time.Since(c.unacked[0].last) >= c.rto.timeout
+}
+
+func (c *Channel) resend(ctx context.Context, t Transport) {
+	if c.pace(ctx) != nil {
+		return
+	}
+	// Recheck after pacing: the oldest message may have been acknowledged.
+	c.mu.Lock()
+	if !c.retryDue() {
+		c.mu.Unlock()
+		return
+	}
+	p := c.unacked[0]
+	now := time.Now()
+	if now.Sub(p.first) > c.cfg.ResendTimeout {
+		c.mu.Unlock()
+		c.finish(ErrUnacknowledged, "")
+		return
+	}
+	p.last = now
+	p.attempts++
+	c.rto.backoff()
+	c.mu.Unlock()
+	c.writeData(t, p.frame)
 }
 
 func (c *Channel) handle(m *message.Message) error {
@@ -669,22 +735,35 @@ func (c *Channel) handle(m *message.Message) error {
 	case message.OutputStreamData:
 		return c.handleOutput(m)
 	case message.Acknowledge:
-		var ack message.AcknowledgeContent
+		// Zero is a valid sequence number. Missing and null fields leave
+		// the destination unchanged, so start outside the sequence space.
+		ack := message.AcknowledgeContent{SequenceNumber: -1}
 		if err := json.Unmarshal(m.Payload, &ack); err != nil {
 			c.cfg.Logger.Warn("dropping malformed acknowledgement", "error", err)
 			return nil
 		}
-		c.handleAck(ack.SequenceNumber)
-	case message.ChannelClosed:
-		var closed message.ChannelClosedContent
-		if err := json.Unmarshal(m.Payload, &closed); err != nil {
-			c.cfg.Logger.Warn("malformed channel_closed message", "error", err)
+		if ack.SequenceNumber >= 0 && ack.MessageType == message.InputStreamData && ack.IsSequentialMessage {
+			c.handleAck(ack)
 		}
+	case message.ChannelClosed:
+		// Merged commands rely on the close reason to report failures.
+		// Only a decodable close message can signal an orderly EOF.
+		var closed *message.ChannelClosedContent
+		err := json.Unmarshal(m.Payload, &closed)
 		end := io.EOF
-		if c.seen > c.expected {
+		switch {
+		case err != nil:
+			end = fmt.Errorf("datachannel: malformed channel_closed message: %w: %w", err, io.ErrUnexpectedEOF)
+		case closed == nil:
+			end = fmt.Errorf("datachannel: null channel_closed message: %w", io.ErrUnexpectedEOF)
+		case c.seen > c.expected:
 			end = fmt.Errorf("datachannel: the session ended without message %d of at least %d: %w", c.expected, c.seen, io.ErrUnexpectedEOF)
 		}
-		c.finish(end, closed.Output)
+		var reason string
+		if closed != nil {
+			reason = closed.Output
+		}
+		c.finish(end, reason)
 	case message.StartPublication, message.PausePublication:
 		// The official plugin ignores these too: retransmission covers
 		// messages sent while the agent is away.
@@ -694,12 +773,15 @@ func (c *Channel) handle(m *message.Message) error {
 	return nil
 }
 
-func (c *Channel) handleAck(seq int64) {
+func (c *Channel) handleAck(ack message.AcknowledgeContent) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, p := range c.unacked {
-		if p.seq != seq {
+		if p.seq != ack.SequenceNumber {
 			continue
+		}
+		if p.id.String() != ack.MessageID {
+			return
 		}
 		c.activity.Add(1)
 		// The round trip of a retransmitted message is ambiguous.

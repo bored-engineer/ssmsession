@@ -71,8 +71,9 @@ type Options struct {
 	// ReconnectTimeout bounds the time spent resuming a session after its
 	// connection is lost. It defaults to 1 minute.
 	ReconnectTimeout time.Duration
-	// SendInterval is the minimum delay between the messages of a session,
-	// which carry up to 1 KiB each. New sets it to 1ms before calling its
+	// SendInterval is the minimum delay between outgoing data messages,
+	// including retries and replay after reconnecting. Acknowledgements
+	// are sent without delay. New sets it to 1ms before calling its
 	// optFns, which limits sending to about 1 MB/s like the official plugin.
 	// Zero disables the limit. The agent paces what it sends by itself.
 	SendInterval time.Duration

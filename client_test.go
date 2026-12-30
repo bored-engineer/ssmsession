@@ -554,6 +554,33 @@ func TestDialSSH(t *testing.T) {
 	}
 }
 
+func TestDialSSHRejectsForwarding(t *testing.T) {
+	srv, client, ctx := newClient(t, port(fakessm.PortProperties))
+	conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{
+		Target: target, DocumentName: "AWS-StartPortForwardingSession",
+	})
+	if conn != nil {
+		defer conn.Close()
+		t.Fatal("DialSSH returned a raw connection for a forwarding session")
+	}
+	if err == nil || !strings.Contains(err.Error(), "LocalPortForwarding") || terminated(srv) != 1 {
+		t.Errorf("DialSSH = %v, terminations = %d", err, terminated(srv))
+	}
+}
+
+func TestDialSSHLegacyAgent(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(map[string]string{"portNumber": "22"})(s)
+		s.AgentVersion = "2.3.672.0" // predates the forwarding disconnect flag
+	})
+	conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target, DocumentName: "CustomSSH"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	checkEcho(t, conn, 100)
+}
+
 func TestDialSSHRefused(t *testing.T) {
 	_, client, ctx := newClient(t, func(s *fakessm.Server) {
 		port(nil)(s)
@@ -578,6 +605,34 @@ func TestCommandMergedFailure(t *testing.T) {
 	cmd.MergeOutput = true
 	if err := cmd.Run(ctx); err == nil || !strings.Contains(err.Error(), "password is incorrect") {
 		t.Errorf("Run = %v", err)
+	}
+}
+
+func TestCommandMergedMalformedClose(t *testing.T) {
+	for _, payload := range []string{"{", "null", `{"Output":42}`} {
+		t.Run(payload, func(t *testing.T) {
+			_, client, ctx := newClient(t, func(s *fakessm.Server) {
+				s.SessionType = message.NonInteractiveCommands
+				s.Handler = func(_ context.Context, a *fakessm.Agent) string {
+					a.Send(message.Output, []byte("partial"))
+					return "failed to run command"
+				}
+				s.ToClient = func(b []byte) [][]byte {
+					var m message.Message
+					if m.UnmarshalBinary(b) == nil && m.Type == message.ChannelClosed {
+						m.Payload = []byte(payload)
+						b, _ = m.MarshalBinary()
+					}
+					return [][]byte{b}
+				}
+			})
+			cmd := client.Command(target, "test")
+			cmd.MergeOutput = true
+			out, err := cmd.Output(ctx)
+			if string(out) != "partial" || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("Output = %q, %v, want partial output and io.ErrUnexpectedEOF", out, err)
+			}
+		})
 	}
 }
 

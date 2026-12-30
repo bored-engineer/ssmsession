@@ -36,7 +36,8 @@ type ShellInput struct {
 	// AWS-StartInteractiveCommand if Command is set, and otherwise to the
 	// account's Session Manager preferences.
 	DocumentName string
-	// Parameters are additional document parameters.
+	// Parameters are additional document parameters. When Command is set, a
+	// supplied command parameter must contain only that value.
 	Parameters map[string][]string
 	// Reason is recorded in the session history.
 	Reason string
@@ -61,7 +62,9 @@ func (c *Client) Shell(ctx context.Context, in *ShellInput) (*Shell, error) {
 		if document == "" {
 			document = documentInteractive
 		}
-		params = withParameter(params, "command", in.Command)
+		if err := setParameter(&params, "command", in.Command); err != nil {
+			return nil, err
+		}
 	}
 	s, err := c.start(ctx, startInput(in.Target, document, in.Reason, params),
 		message.StandardStream, message.InteractiveCommands)
@@ -158,13 +161,14 @@ func startInput(target, document, reason string, params map[string][]string) *ss
 	return in
 }
 
-// withParameter sets a parameter unless it is already present.
-func withParameter(params map[string][]string, name, value string) map[string][]string {
-	if params == nil {
-		params = make(map[string][]string)
+// setParameter rejects conflicting assignments before starting a session.
+func setParameter(params *map[string][]string, name, value string) error {
+	if *params == nil {
+		*params = make(map[string][]string)
 	}
-	if _, ok := params[name]; !ok {
-		params[name] = []string{value}
+	if v, ok := (*params)[name]; ok && (len(v) != 1 || v[0] != value) {
+		return fmt.Errorf("ssmsession: conflicting document parameter %q", name)
 	}
-	return params
+	(*params)[name] = []string{value}
+	return nil
 }

@@ -562,6 +562,21 @@ func TestDialWebsocketRequiresTLS(t *testing.T) {
 	}
 }
 
+func TestMalformedClosePreservesReason(t *testing.T) {
+	frame, err := (&message.Message{
+		Type:    message.ChannelClosed,
+		Payload: []byte(`{"SchemaVersion":"invalid","Output":"failed to start"}`),
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, ch := open(t, nil, datachannel.Config{})
+	srv.Agent().SendFrame(frame)
+	if _, _, err := ch.Receive(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) || ch.CloseReason() != "failed to start" {
+		t.Errorf("Receive = %v, reason %q", err, ch.CloseReason())
+	}
+}
+
 func TestCloseWithSequenceGap(t *testing.T) {
 	_, ch := open(t, func(s *fakessm.Server) {
 		s.SkipHandshake = true

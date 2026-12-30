@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -47,7 +48,8 @@ type ForwardInput struct {
 	// DocumentName defaults to AWS-StartPortForwardingSession, or
 	// AWS-StartPortForwardingSessionToRemoteHost if Host is set.
 	DocumentName string
-	// Parameters are additional document parameters.
+	// Parameters are additional document parameters. If supplied, portNumber and
+	// host must each contain one value matching Port and Host respectively.
 	Parameters map[string][]string
 	// Reason is recorded in the session history.
 	Reason string
@@ -73,9 +75,16 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 		return nil, fmt.Errorf("ssmsession: invalid port %d", in.Port)
 	}
 	document := in.DocumentName
-	params := withParameter(maps.Clone(in.Parameters), "portNumber", strconv.Itoa(in.Port))
+	params := maps.Clone(in.Parameters)
+	if err := setParameter(&params, "portNumber", strconv.Itoa(in.Port)); err != nil {
+		return nil, err
+	}
+	if _, supplied := params["host"]; supplied || in.Host != "" {
+		if err := setParameter(&params, "host", in.Host); err != nil {
+			return nil, err
+		}
+	}
 	if in.Host != "" {
-		params = withParameter(params, "host", in.Host)
 		if document == "" {
 			document = documentRemotePort
 		}
@@ -112,8 +121,20 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 	return f, nil
 }
 
-// startForward starts a session and verifies the type of its port properties.
 func (c *Client) startForward(ctx context.Context, input *ssm.StartSessionInput, want string) (*session, error) {
+	s, err := c.startPort(ctx, input, want)
+	if err != nil {
+		return nil, err
+	}
+	if !s.agentNewerThan(versionDisconnectFlag) {
+		return nil, errors.Join(fmt.Errorf("ssmsession: port forwarding needs agent 2.3.714.0 or later, not %q", s.Handshake().AgentVersion), s.Close())
+	}
+	return s, nil
+}
+
+// startPort verifies the wire protocol. SSH uses a raw stream even on
+// agents that predate the port forwarding disconnect flag.
+func (c *Client) startPort(ctx context.Context, input *ssm.StartSessionInput, want string) (*session, error) {
 	s, err := c.start(ctx, input, message.Port)
 	if err != nil {
 		return nil, err
@@ -125,11 +146,11 @@ func (c *Client) startForward(ctx context.Context, input *ssm.StartSessionInput,
 	err = json.Unmarshal(s.ch.Handshake().Properties, &props)
 	switch {
 	case err != nil:
-		err = fmt.Errorf("ssmsession: invalid port forwarding properties: %w", err)
+		err = fmt.Errorf("ssmsession: invalid port session properties: %w", err)
+	case want == "" && props.Type != "":
+		err = fmt.Errorf("ssmsession: document %q does not support a raw SSH stream (port type %q)", *input.DocumentName, props.Type)
 	case props.Type != want:
-		err = fmt.Errorf("ssmsession: document %q does not support port forwarding", *input.DocumentName)
-	case !s.agentNewerThan(versionDisconnectFlag):
-		err = fmt.Errorf("ssmsession: port forwarding needs agent 2.3.714.0 or later, not %q", s.Handshake().AgentVersion)
+		err = fmt.Errorf("ssmsession: document %q does not support port forwarding (port type %q, want %q)", *input.DocumentName, props.Type, want)
 	}
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
@@ -558,16 +579,17 @@ func (t *muxTransport) wait(ctx context.Context) {
 
 type muxConn struct {
 	*smux.Stream
-	f        *muxForwarder
-	refused  int64
-	read     atomic.Bool
-	closed   atomic.Bool
-	writer   net.Conn
-	closing  chan struct{}
-	readMu   sync.Mutex
-	sent     chan struct{}
-	mu       sync.Mutex
-	writeErr error
+	f            *muxForwarder
+	refused      int64
+	read         atomic.Bool
+	closed       atomic.Bool
+	writer       net.Conn
+	closing      chan struct{}
+	readMu       sync.Mutex
+	readDeadline time.Time // guarded by mu
+	sent         chan struct{}
+	mu           sync.Mutex
+	writeErr     error
 }
 
 func newMuxConn(f *muxForwarder, stream *smux.Stream, refused int64) *muxConn {
@@ -609,6 +631,13 @@ func (c *muxConn) Read(p []byte) (int, error) {
 	if c.closed.Load() || c.f.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	// smux checks its deadline only after consuming buffered data.
+	c.mu.Lock()
+	d := c.readDeadline
+	c.mu.Unlock()
+	if !d.IsZero() && !time.Now().Before(d) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	n, err := c.Stream.Read(p)
 	if n > 0 {
 		c.read.Store(true)
@@ -624,6 +653,8 @@ func (c *muxConn) readError(err error) error {
 		return nil
 	case c.closed.Load() || c.f.closed.Load():
 		return net.ErrClosed
+	case err == smux.ErrTimeout:
+		return os.ErrDeadlineExceeded
 	case err == smux.ErrInvalidProtocol:
 		return c.f.brokenError(err)
 	case err != io.EOF && err != io.ErrClosedPipe:
@@ -688,6 +719,7 @@ func (c *muxConn) SetReadDeadline(t time.Time) error {
 	if c.closed.Load() || c.f.closed.Load() {
 		return net.ErrClosed
 	}
+	c.readDeadline = t
 	return c.Stream.SetReadDeadline(t)
 }
 

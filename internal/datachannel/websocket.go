@@ -68,12 +68,22 @@ func DialWebsocket(ctx context.Context, cfg WebsocketConfig) (Transport, error) 
 			return nil, fmt.Errorf("signing request: %w", err)
 		}
 	}
+	// The signed upgrade and the token belong only to the original endpoint.
+	// Copy the client so other users retain their redirect policy.
+	client := cfg.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	upgrade := *client
+	upgrade.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	conn, resp, err := websocket.Dial(ctx, cfg.URL, &websocket.DialOptions{
-		HTTPClient: cfg.HTTPClient,
+		HTTPClient: &upgrade,
 		HTTPHeader: req.Header,
 	})
 	if err != nil {
-		if resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 			return nil, Permanent(err)
 		}
 		return nil, err

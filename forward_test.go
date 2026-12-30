@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -319,6 +320,34 @@ func TestForwardPreservesUnreadResponseAfterWriteFailure(t *testing.T) {
 	}
 }
 
+func TestForwardBufferedReadDeadline(t *testing.T) {
+	_, conn, _, _ := forwardWithStall(t)
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "ab"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1)
+	if _, err := io.ReadFull(conn, buf); err != nil || buf[0] != 'a' {
+		t.Fatalf("first byte = %q, %v", buf, err)
+	}
+	// Leave the second byte in smux. An expired deadline must not consume it.
+	if err := conn.SetDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expired Read = %d, %v, want 0, os.ErrDeadlineExceeded", n, err)
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, buf); err != nil || buf[0] != 'b' {
+		t.Fatalf("after clearing deadline = %q, %v", buf, err)
+	}
+}
+
 func TestForwardConcurrentReadDeadline(t *testing.T) {
 	_, conn, _, _ := forwardWithStall(t)
 	defer conn.Close()
@@ -334,8 +363,8 @@ func TestForwardConcurrentReadDeadline(t *testing.T) {
 		select {
 		case err := <-results:
 			var ne net.Error
-			if !errors.As(err, &ne) || !ne.Timeout() {
-				t.Errorf("Read = %v, want timeout", err)
+			if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &ne) || !ne.Timeout() {
+				t.Errorf("Read = %v, want timeout matching os.ErrDeadlineExceeded", err)
 			}
 		case <-time.After(time.Second):
 			t.Fatal("reader stayed blocked")

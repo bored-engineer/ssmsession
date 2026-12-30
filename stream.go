@@ -11,8 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/bored-engineer/ssmsession/internal/message"
 )
 
 // Addr is the address of a connection tunnelled through a session.
@@ -41,9 +39,11 @@ type SSHInput struct {
 	Target string
 	// Port defaults to 22.
 	Port int
-	// DocumentName defaults to AWS-StartSSHSession.
+	// DocumentName defaults to AWS-StartSSHSession. Custom documents must
+	// provide a raw Port session with an empty or omitted type property.
 	DocumentName string
-	// Parameters are additional document parameters.
+	// Parameters are additional document parameters. If supplied, portNumber must
+	// contain only the requested port, including the default of 22.
 	Parameters map[string][]string
 	// Reason is recorded in the session history.
 	Reason string
@@ -63,8 +63,11 @@ func (c *Client) DialSSH(ctx context.Context, in *SSHInput) (*Conn, error) {
 	if document == "" {
 		document = documentSSH
 	}
-	params := withParameter(maps.Clone(in.Parameters), "portNumber", strconv.Itoa(port))
-	s, err := c.start(ctx, startInput(in.Target, document, in.Reason, params), message.Port)
+	params := maps.Clone(in.Parameters)
+	if err := setParameter(&params, "portNumber", strconv.Itoa(port)); err != nil {
+		return nil, err
+	}
+	s, err := c.startPort(ctx, startInput(in.Target, document, in.Reason, params), "")
 	if err != nil {
 		return nil, err
 	}
