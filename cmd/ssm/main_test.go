@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/bored-engineer/ssmsession"
 	"github.com/bored-engineer/ssmsession/internal/fakessm"
 	"github.com/bored-engineer/ssmsession/internal/message"
@@ -117,6 +122,11 @@ func TestRunArgumentValidation(t *testing.T) {
 		{"forward mix -L and positional", []string{"forward", "-L", "8080:80", "i-123", "8080", "80"}, "cannot combine -L"},
 		{"bad param format", []string{"--param", "noequals", "exec", "i-123", "ls"}, "key=value"},
 		{"empty param key", []string{"--param", "=val", "exec", "i-123", "ls"}, "key=value"},
+		{"attach missing input", []string{"attach"}, "provide a session ID"},
+		{"attach extra args", []string{"attach", "s-1", "s-2"}, "usage: ssm attach"},
+		{"attach both session-id and arg", []string{"attach", "--session-id", "s-1", "s-2"}, "both as --session-id"},
+		{"attach both from-file and json", []string{"attach", "--from-file", "a", "--json", "{}"}, "both --from-file and --json"},
+		{"attach both ssh and local", []string{"attach", "s-1", "--ssh", "-L", "8080"}, "cannot combine --ssh and -L"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,9 +159,11 @@ func TestVersionAndHelp(t *testing.T) {
 		{"help", "exec"},
 		{"help", "forward"},
 		{"help", "ssh"},
+		{"help", "attach"},
 		{"help", "version"},
 		{"exec", "-h"},
 		{"forward", "--help"},
+		{"attach", "--help"},
 	} {
 		var out, errBuf bytes.Buffer
 		a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errBuf}
@@ -421,5 +433,196 @@ func TestForwardEndToEndMultipleSpecs(t *testing.T) {
 	}
 	if len(srv.Started) != 2 {
 		t.Fatalf("started %d sessions, want 2", len(srv.Started))
+	}
+}
+
+func TestParseAttachJSON(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		wantID    string
+		wantURL   string
+		wantToken string
+		wantTgt   string
+	}{
+		{
+			name:      "ssm_start_session",
+			input:     `{"SessionId":"s-1","StreamUrl":"wss://a","TokenValue":"t-1"}`,
+			wantID:    "s-1",
+			wantURL:   "wss://a",
+			wantToken: "t-1",
+		},
+		{
+			name:      "cloudshell_camel_case",
+			input:     `{"sessionId":"s-2","streamUrl":"wss://b","tokenValue":"t-2"}`,
+			wantID:    "s-2",
+			wantURL:   "wss://b",
+			wantToken: "t-2",
+		},
+		{
+			name:      "ecs_execute_command_nested",
+			input:     `{"clusterArn":"arn:aws:ecs:...","session":{"sessionId":"s-3","streamUrl":"wss://c","tokenValue":"t-3"}}`,
+			wantID:    "s-3",
+			wantURL:   "wss://c",
+			wantToken: "t-3",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, u, tok, tgt, err := parseAttachJSON([]byte(tc.input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if id != tc.wantID || u != tc.wantURL || tok != tc.wantToken || tgt != tc.wantTgt {
+				t.Fatalf("got (%q,%q,%q,%q), want (%q,%q,%q,%q)", id, u, tok, tgt, tc.wantID, tc.wantURL, tc.wantToken, tc.wantTgt)
+			}
+		})
+	}
+}
+
+func TestAttachPresignedZeroCredsEndToEnd(t *testing.T) {
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.SkipHandshake = true
+	srv.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+		a.Send(message.Output, []byte("cloudshell> "))
+		return fakessm.Echo(ctx, a)
+	}
+
+	started, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("cloudshell")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(aws.ToString(started.StreamUrl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("X-Amz-Signature", "sig")
+	u.RawQuery = q.Encode()
+
+	// Exercise the real production zero-credential path (newClient == nil).
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	var stdout, stderr bytes.Buffer
+	a := &app{
+		stdin:  strings.NewReader("whoami\x04"),
+		stdout: &stdout,
+		stderr: &stderr,
+	}
+	if err := a.run(t.Context(), []string{
+		"attach", "--url", u.String(), "--token", aws.ToString(started.TokenValue), "--fast",
+	}); err != nil {
+		t.Fatalf("run = %v", err)
+	}
+	if stdout.String() != "cloudshell> whoami" {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), "cloudshell> whoami")
+	}
+	if len(srv.Terminated) != 0 {
+		t.Fatalf("Terminated = %v, want none for presigned URL", srv.Terminated)
+	}
+}
+
+func TestAttachFromFileAndForwardEndToEnd(t *testing.T) {
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	go func() {
+		conn, err := backend.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(conn, conn)
+	}()
+
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.SessionType = message.Port
+	srv.Properties = fakessm.PortProperties
+	srv.Handler = fakessm.Mux(backend.Addr().String())
+
+	started, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("i-fwd")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"session": map[string]string{
+			"sessionId":  aws.ToString(started.SessionId),
+			"streamUrl":  aws.ToString(started.StreamUrl),
+			"tokenValue": aws.ToString(started.TokenValue),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonPath := filepath.Join(t.TempDir(), "session.json")
+	if err := os.WriteFile(jsonPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stderrR, stderrW := io.Pipe()
+	a, _ := newTestApp(srv, strings.NewReader(""), io.Discard, stderrW)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- a.run(ctx, []string{"attach", "--from-file", jsonPath, "-L", "127.0.0.1:0", "--detach"})
+	}()
+
+	scanner := bufio.NewScanner(stderrR)
+	var addr string
+	for scanner.Scan() {
+		if rest, ok := strings.CutPrefix(scanner.Text(), "listening on "); ok {
+			addr = rest
+			break
+		}
+	}
+	if addr == "" {
+		t.Fatal("did not get listening address")
+	}
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("echo = %q, %v", buf, err)
+	}
+	_ = conn.Close()
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("run = %v", err)
+	}
+	if len(srv.Terminated) != 0 {
+		t.Fatalf("Terminated = %v, want none with --detach", srv.Terminated)
+	}
+}
+
+func TestAttachBySessionIDEndToEnd(t *testing.T) {
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.Handler = fakessm.Echo
+
+	started, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("i-resume")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	a, _ := newTestApp(srv, strings.NewReader("resumed\x04"), &stdout, &stderr)
+	if err := a.run(t.Context(), []string{"attach", aws.ToString(started.SessionId)}); err != nil {
+		t.Fatalf("run = %v", err)
+	}
+	if stdout.String() != "resumed" {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), "resumed")
+	}
+	if srv.Resumed != 1 {
+		t.Fatalf("Resumed = %d, want 1", srv.Resumed)
 	}
 }

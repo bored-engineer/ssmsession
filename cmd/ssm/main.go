@@ -5,6 +5,7 @@
 //	ssm [flags] forward [flags] <target> <local> [host:]<port>
 //	ssm [flags] forward [flags] -L <[bind:]local:[host:]remote> ... <target>
 //	ssm [flags] ssh [flags] <target> [port]
+//	ssm [flags] attach [flags] [session-id]
 //	ssm version
 //
 // The ssh subcommand is designed for use as an OpenSSH ProxyCommand:
@@ -98,6 +99,24 @@ func (o *commonOpts) register(fs *pflag.FlagSet) {
 	fs.BoolVarP(&o.verbose, "verbose", "v", o.verbose, "enable debug logging to stderr")
 }
 
+func (a *app) clientOptions(opts *commonOpts) []func(*ssmsession.Options) {
+	var clientOpts []func(*ssmsession.Options)
+	if opts.fast {
+		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.SendInterval = 0 })
+	}
+	if opts.reconnectTimeout > 0 {
+		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.ReconnectTimeout = opts.reconnectTimeout })
+	}
+	if opts.closeTimeout > 0 {
+		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.CloseTimeout = opts.closeTimeout })
+	}
+	if opts.verbose {
+		logger := slog.New(slog.NewTextHandler(a.stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.Logger = logger })
+	}
+	return clientOpts
+}
+
 func (a *app) client(ctx context.Context, opts *commonOpts) (*ssmsession.Client, error) {
 	if a.newClient != nil {
 		return a.newClient(ctx, opts)
@@ -113,21 +132,7 @@ func (a *app) client(ctx context.Context, opts *commonOpts) (*ssmsession.Client,
 	if err != nil {
 		return nil, err
 	}
-	var clientOpts []func(*ssmsession.Options)
-	if opts.fast {
-		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.SendInterval = 0 })
-	}
-	if opts.reconnectTimeout > 0 {
-		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.ReconnectTimeout = opts.reconnectTimeout })
-	}
-	if opts.closeTimeout > 0 {
-		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.CloseTimeout = opts.closeTimeout })
-	}
-	if opts.verbose {
-		logger := slog.New(slog.NewTextHandler(a.stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.Logger = logger })
-	}
-	return ssmsession.New(cfg, clientOpts...), nil
+	return ssmsession.New(cfg, a.clientOptions(opts)...), nil
 }
 
 func (a *app) run(ctx context.Context, args []string) error {
@@ -167,6 +172,8 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return a.runForward(ctx, &opts, subArgs)
 	case "ssh":
 		return a.runSSH(ctx, &opts, subArgs)
+	case "attach":
+		return a.runAttach(ctx, &opts, subArgs)
 	case "version":
 		if len(subArgs) > 0 {
 			return errors.New("version takes no arguments")
@@ -188,6 +195,7 @@ func (a *app) rootUsage(w io.Writer, fs *pflag.FlagSet) {
 	fmt.Fprintln(w, "  exec     Run a non-interactive command with separate stderr and exit code")
 	fmt.Fprintln(w, "  forward  Forward local ports to the target or a remote host")
 	fmt.Fprintln(w, "  ssh      Connect stdin/stdout to sshd (for use as OpenSSH ProxyCommand)")
+	fmt.Fprintln(w, "  attach   Attach to a session started out of band (e.g. CloudShell)")
 	fmt.Fprintln(w, "  version  Print version information")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags (accepted before or after the command):")
@@ -212,7 +220,7 @@ func (a *app) runHelp(args []string) error {
 	sub := *a
 	sub.stderr = a.stdout
 	switch args[0] {
-	case "shell", "exec", "forward", "ssh":
+	case "shell", "exec", "forward", "ssh", "attach":
 		return sub.run(context.Background(), []string{args[0], "--help"})
 	case "version":
 		fmt.Fprintln(a.stdout, "Usage: ssm version")
@@ -265,6 +273,14 @@ func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) err
 	if err != nil {
 		return err
 	}
+	eofSeq := "\rexit\r"
+	if command != "" {
+		eofSeq = "\x04"
+	}
+	return a.serveShell(ctx, sh, isTTY, fd, in.Cols, in.Rows, eofSeq)
+}
+
+func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, fd, cols, rows int, eofSeq string) error {
 	if msg := sh.Handshake().CustomerMessage; msg != "" {
 		fmt.Fprintln(a.stderr, strings.TrimRight(msg, "\r\n"))
 	}
@@ -274,16 +290,18 @@ func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) err
 			return errors.Join(err, sh.Close())
 		}
 		defer term.Restore(fd, state)
-		go watchResize(ctx, sh.Done(), fd, in.Cols, in.Rows, func(c, r int) error {
+		go watchResize(ctx, sh.Done(), fd, cols, rows, func(c, r int) error {
 			return sh.Resize(ctx, c, r)
 		})
 	}
-	err = a.pipe(ctx, sh, func() {
+	pipeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err := a.pipe(pipeCtx, sh, func() {
 		// The remote side is a terminal, which has no end of input.
-		if command == "" {
-			_, _ = io.WriteString(sh, "\rexit\r")
+		if eofSeq != "" {
+			_, _ = io.WriteString(sh, eofSeq)
 		} else {
-			_, _ = io.WriteString(sh, "\x04")
+			cancel()
 		}
 	})
 	if reason := sh.CloseReason(); reason != "" {

@@ -34,6 +34,10 @@ conn, err = client.DialSSH(ctx, &ssmsession.SSHInput{Target: "i-0123456789abcdef
 
 // Open an interactive shell (io.ReadWriteCloser with Resize).
 sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: "i-0123456789abcdef0", Cols: 80, Rows: 24})
+
+// Or attach to an out-of-band session (e.g. AWS CloudShell, ecs:ExecuteCommand).
+// Presigned URLs work even with an empty aws.Config{}.
+sh, err = client.AttachShell(ctx, &ssmsession.AttachInput{StreamURL: streamURL, TokenValue: token})
 ```
 
 ## CLI
@@ -54,6 +58,11 @@ ssm exec i-0123456789abcdef0 uname -a
 # Port forwarding (two-arg form or repeatable SSH-style -L specs)
 ssm forward i-0123456789abcdef0 8080 80
 ssm forward i-0123456789abcdef0 -L 8080:80 -L 5432:db.internal:5432
+
+# Attach to an out-of-band session (e.g. AWS CloudShell, ecs:ExecuteCommand, or session ID)
+ssm attach --url 'wss://...' --token '...'
+ssm attach --from-file session.json
+ssm attach user-0123456789abcdef0
 ```
 
 Use `ssm ssh` as an OpenSSH `ProxyCommand` in `~/.ssh/config`:
@@ -71,6 +80,7 @@ Common flags (`--profile`, `--region`, `--document`, `--reason`, `--param key=va
 - Non-interactive commands with separate stdout/stderr and exit codes
 - Multiplexed port forwarding to local or remote hosts
 - Direct SSH connections (including Windows)
+- Attaching to out-of-band sessions (`AttachShell`, `AttachSSH`, `AttachForward`), including presigned URLs like AWS CloudShell without AWS credentials
 - KMS encryption (including random challenge encryption context)
 - Automatic session resume after connection drops
 - Custom SSM session documents and parameters

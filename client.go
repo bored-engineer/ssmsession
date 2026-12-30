@@ -94,10 +94,11 @@ const defaultSendInterval = time.Millisecond
 
 // Client starts sessions. It is safe for concurrent use.
 type Client struct {
-	opts   Options
-	region string
-	creds  aws.CredentialsProvider
-	signer *v4.Signer
+	opts      Options
+	region    string
+	creds     aws.CredentialsProvider
+	signer    *v4.Signer
+	customSSM bool
 }
 
 // New returns a Client. The region and credentials of cfg are also used to sign
@@ -107,6 +108,7 @@ func New(cfg aws.Config, optFns ...func(*Options)) *Client {
 	for _, fn := range optFns {
 		fn(&opts)
 	}
+	customSSM := opts.SSM != nil
 	if opts.SSM == nil {
 		opts.SSM = ssm.NewFromConfig(cfg)
 	}
@@ -122,7 +124,17 @@ func New(cfg aws.Config, optFns ...func(*Options)) *Client {
 	if opts.CloseTimeout <= 0 {
 		opts.CloseTimeout = defaultCloseTimeout
 	}
-	return &Client{opts: opts, region: cfg.Region, creds: cfg.Credentials, signer: v4.NewSigner()}
+	return &Client{
+		opts:      opts,
+		region:    cfg.Region,
+		creds:     cfg.Credentials,
+		signer:    v4.NewSigner(),
+		customSSM: customSSM,
+	}
+}
+
+func (c *Client) hasSSM() bool {
+	return c.customSSM || !isAnonymous(c.creds)
 }
 
 // Handshake is the information received from the agent when a session starts.
@@ -140,13 +152,24 @@ type Handshake struct {
 // session is embedded by the exported types. Its exported methods are part of
 // their API, so it must not export access to the payloads they consume.
 type session struct {
-	client *Client
-	id     string
-	ch     *datachannel.Channel
+	client      *Client
+	id          string
+	ch          *datachannel.Channel
+	noTerminate bool
 
 	closing   atomic.Bool // Close was called before the session ended
 	closeOnce sync.Once
 	closeErr  error
+}
+
+type openParams struct {
+	sessionID   string
+	target      string
+	streamURL   string
+	tokenValue  string
+	resumeFirst bool
+	noSSM       bool
+	noTerminate bool
 }
 
 // startAny starts a session and waits for the agent to accept it. ctx only
@@ -156,28 +179,48 @@ func (c *Client) startAny(ctx context.Context, in *ssm.StartSessionInput) (*sess
 	if err != nil {
 		return nil, fmt.Errorf("ssmsession: starting session: %w", err)
 	}
-	s := &session{client: c, id: aws.ToString(out.SessionId)}
+	return c.openSession(ctx, openParams{
+		sessionID:  aws.ToString(out.SessionId),
+		target:     aws.ToString(in.Target),
+		streamURL:  aws.ToString(out.StreamUrl),
+		tokenValue: aws.ToString(out.TokenValue),
+	})
+}
+
+func (c *Client) openSession(ctx context.Context, p openParams) (*session, error) {
+	s := &session{client: c, id: p.sessionID, noTerminate: p.noTerminate}
 	conn := &connector{
-		client:   c,
-		id:       s.id,
-		clientID: uuid.NewString(),
-		url:      aws.ToString(out.StreamUrl),
-		token:    aws.ToString(out.TokenValue),
+		client:      c,
+		id:          s.id,
+		clientID:    uuid.NewString(),
+		url:         p.streamURL,
+		token:       p.tokenValue,
+		resumeFirst: p.resumeFirst,
+		noResume:    p.noSSM,
 	}
 	interval := c.opts.SendInterval
 	if interval == 0 {
 		interval = -1 // zero is the default of datachannel
 	}
+	var verify func(context.Context) error
+	if !p.noSSM {
+		verify = conn.verify
+	}
+	var err error
 	s.ch, err = datachannel.Open(ctx, datachannel.Config{
 		Connect:          conn.connect,
-		Verify:           conn.verify,
-		DataKey:          c.dataKey(s.id, aws.ToString(in.Target)),
+		Verify:           verify,
+		DataKey:          c.dataKey(s.id, p.target),
 		Logger:           c.opts.Logger.With("session_id", s.id),
 		ReconnectTimeout: c.opts.ReconnectTimeout,
 		SendInterval:     interval,
 	})
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("ssmsession: session %s: %w", s.id, err), s.terminate(ctx))
+		openErr := fmt.Errorf("ssmsession: session %s: %w", s.id, err)
+		if !s.noTerminate {
+			return nil, errors.Join(openErr, s.terminate(ctx))
+		}
+		return nil, openErr
 	}
 	return s, nil
 }
@@ -243,7 +286,7 @@ func (s *session) Close() error {
 			// The flush below must cover all input that is ever accepted.
 			s.ch.CloseInput()
 			s.discardOutput(ctx)
-			if s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
+			if !s.noTerminate && s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
 				_ = s.ch.SendFlag(ctx, message.TerminateSession)
 			}
 			flushCtx, cancel := context.WithTimeout(ctx, s.client.opts.CloseTimeout/2)
@@ -258,7 +301,7 @@ func (s *session) Close() error {
 			s.closeErr = fmt.Errorf("ssmsession: unacknowledged output: %w", s.closeErr)
 		}
 		// A session that was ended by the remote side needs no termination.
-		if s.ch.Err() != io.EOF {
+		if !s.noTerminate && s.ch.Err() != io.EOF {
 			s.closeErr = errors.Join(s.closeErr, s.terminate(ctx))
 		}
 		_ = s.ch.Close()
@@ -348,14 +391,17 @@ type connector struct {
 	client       *Client
 	id, clientID string
 	url, token   string
+	resumeFirst  bool
+	noResume     bool
 }
 
 func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Transport, error) {
-	if resume {
+	if (resume && !c.noResume) || c.resumeFirst {
 		out, err := c.resume(ctx)
 		if err != nil {
 			return nil, err
 		}
+		c.resumeFirst = false
 		c.token = aws.ToString(out.TokenValue)
 		c.url = cmp.Or(aws.ToString(out.StreamUrl), c.url)
 	}
