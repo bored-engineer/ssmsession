@@ -101,7 +101,7 @@ Container runtime IDs are returned by `ecs:DescribeTasks`.
 
 Required actions: `ssm:StartSession`, `ssm:ResumeSession`, `ssm:TerminateSession`, plus `kms:GenerateDataKey` for KMS-encrypted sessions. Restrictive policies may also require `ssmmessages:OpenDataChannel`.
 
-All requests include `ssmsession/<version>` in the user agent for CloudTrail auditing.
+All requests include `ssmsession/<version> (+https://github.com/bored-engineer/ssmsession)` in the user agent for CloudTrail auditing.
 
 ## Agent versions
 

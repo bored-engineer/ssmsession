@@ -75,7 +75,7 @@ func TestUserAgent(t *testing.T) {
 					continue
 				}
 				ua := got[n].Header.Get("User-Agent")
-				if want := userAgentName + "/" + moduleVersion(); strings.Count(ua, want) != 1 {
+				if want := userAgent(); strings.Count(ua, want) != 1 || !strings.Contains(ua, "(+https://github.com/bored-engineer/ssmsession)") {
 					t.Errorf("%s: user agent %q, want %q", name, ua, want)
 				}
 				if auth := got[n].Header.Get("Authorization"); auth == "" || strings.Contains(auth, "user-agent") {

@@ -409,7 +409,7 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 		URL:        c.url,
 		Token:      c.token,
 		ClientID:   c.clientID,
-		UserAgent:  userAgentName + "/" + moduleVersion(),
+		UserAgent:  userAgent(),
 		HTTPClient: c.client.opts.HTTPClient,
 	}
 	if !isAnonymous(c.client.creds) {
