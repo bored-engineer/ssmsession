@@ -1,0 +1,97 @@
+package ssmsession
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/bored-engineer/ssmsession/internal/fakessm"
+	"github.com/bored-engineer/ssmsession/internal/message"
+	"github.com/xtaci/smux"
+)
+
+func TestMuxConfig(t *testing.T) {
+	for version, disabled := range map[string]bool{"3.1.1511.0": false, "3.1.1575.0": true} {
+		cfg := muxConfig(version, time.Minute)
+		if err := smux.VerifyConfig(cfg); err != nil {
+			t.Error(err)
+		}
+		if cfg.KeepAliveDisabled != disabled {
+			t.Errorf("KeepAliveDisabled = %v for agent %s", cfg.KeepAliveDisabled, version)
+		}
+		// smux gives up if nothing arrives between two ticks of the timeout. The
+		// last keep-alive may precede the outage by an interval.
+		if cfg.KeepAliveTimeout < time.Minute+2*cfg.KeepAliveInterval {
+			t.Errorf("KeepAliveTimeout = %v is too short to resume the session", cfg.KeepAliveTimeout)
+		}
+	}
+}
+
+// TestMuxFailure breaks smux while the session stays open.
+func TestMuxFailure(t *testing.T) {
+	for name, fail := range map[string]func(*Forwarder, *fakessm.Agent){
+		// What smux does if it receives no keep-alives.
+		"keep-alive": func(f *Forwarder, _ *fakessm.Agent) { _ = f.mux.mux.Close() },
+		"protocol":   func(_ *Forwarder, a *fakessm.Agent) { a.Send(message.Output, make([]byte, 8)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			srv := fakessm.New()
+			defer srv.Close()
+			srv.SessionType, srv.Properties = message.Port, fakessm.PortProperties
+			srv.Handler = fakessm.Mux(l.Addr().String())
+			client := New(aws.Config{}, func(o *Options) { o.SSM, o.KMS = srv, srv })
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			f, err := client.Forward(ctx, &ForwardInput{Target: "i-1", Port: 80})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			conn, err := f.Dial(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			local, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			served := make(chan error, 1)
+			go func() { served <- f.Serve(ctx, local) }()
+
+			fail(f, srv.Agent())
+			if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("Read = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if err := <-served; !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("Serve = %v, want io.ErrUnexpectedEOF", err)
+			}
+			select {
+			case <-f.Done():
+			default:
+				t.Error("Done is not closed")
+			}
+			if err := f.Err(); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("Err = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if _, err := f.Dial(ctx); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("Dial = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Errorf("Close = %v", err)
+			}
+			if n := len(srv.Terminated); n != 1 {
+				t.Errorf("the session was terminated %d times", n)
+			}
+		})
+	}
+}

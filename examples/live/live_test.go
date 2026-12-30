@@ -186,6 +186,31 @@ func TestForward(t *testing.T) {
 	wg.Wait()
 }
 
+// TestForwardRemoteClose makes sshd close the connection. Agents without
+// multiplexing only report this for some documents.
+func TestForwardRemoteClose(t *testing.T) {
+	client, target, ctx := setup(t)
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 22})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for range 2 {
+		conn, err := f.Dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		if _, err := io.WriteString(conn, "not ssh\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := io.ReadAll(conn); err != nil || !strings.HasPrefix(string(b), "SSH-2.0-") {
+			t.Errorf("ReadAll = %q, %v", b, err)
+		}
+		_ = conn.Close()
+	}
+}
+
 func TestForwardRefused(t *testing.T) {
 	client, target, ctx := setup(t)
 	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 1})

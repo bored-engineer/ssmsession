@@ -305,14 +305,17 @@ func TestForwardPreservesUnreadResponseAfterWriteFailure(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		_, err = conn.Write([]byte("b"))
 	}
-	if !errors.Is(err, io.EOF) {
+	if !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("Write = %v", err)
 	}
 	if b, err := io.ReadAll(conn); err != nil || string(b) != "last reply" {
 		t.Errorf("ReadAll = %q, %v", b, err)
 	}
-	if err := f.Close(); !errors.Is(err, io.EOF) {
-		t.Errorf("Close lost the write failure: %v", err)
+	if err := conn.Close(); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("closing the connection lost the write failure: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Errorf("Close = %v after the destination closed a connection", err)
 	}
 }
 
@@ -382,5 +385,173 @@ func TestServeRetriesTemporaryErrors(t *testing.T) {
 	cancel()
 	if err := <-finished; !errors.Is(err, context.Canceled) {
 		t.Errorf("Serve = %v", err)
+	}
+}
+
+// listen serves each connection with handle, which need not close it.
+func listen(t *testing.T, handle func(net.Conn)) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				handle(conn)
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+// TestForwardBasicRemoteClose closes connections from the destination, which
+// agents without multiplexing only report for the SSH document.
+func TestForwardBasicRemoteClose(t *testing.T) {
+	addr := listen(t, func(conn net.Conn) { _, _ = io.WriteString(conn, "bye") })
+	srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.AgentVersion = "3.0.196.0"
+		s.Handler = fakessm.Basic(addr, false)
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for range 2 {
+		conn, err := f.Dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if b, err := io.ReadAll(conn); err != nil || string(b) != "bye" {
+			t.Errorf("ReadAll = %q, %v", b, err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	defer srv.Lock()()
+	if in := srv.Started[1]; *in.DocumentName != "AWS-StartSSHSession" || in.Parameters["portNumber"][0] != "80" {
+		t.Errorf("connected with %q, %v", *in.DocumentName, in.Parameters)
+	}
+}
+
+func TestForwardBasicDocuments(t *testing.T) {
+	const portDocument = "AWS-StartPortForwardingSession"
+	for name, tc := range map[string]struct {
+		deny string
+		in   ssmsession.ForwardInput
+	}{
+		"denied":     {deny: "AWS-StartSSHSession"},
+		"document":   {in: ssmsession.ForwardInput{DocumentName: portDocument}},
+		"parameters": {in: ssmsession.ForwardInput{Parameters: map[string][]string{"option": {"x"}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			addr := echoServer(t)
+			srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+				port(fakessm.PortProperties)(s)
+				s.AgentVersion = "3.0.196.0"
+				s.Handler = fakessm.Basic(addr, false)
+				s.DenyDocument = tc.deny
+			})
+			tc.in.Target, tc.in.Port = target, 80
+			f, err := client.Forward(ctx, &tc.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			for range 2 {
+				conn, err := f.Dial(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkEcho(t, conn, 100)
+				_ = conn.Close()
+			}
+			defer srv.Lock()()
+			for _, in := range srv.Started {
+				if *in.DocumentName != portDocument {
+					t.Errorf("started %q", *in.DocumentName)
+				}
+			}
+		})
+	}
+}
+
+// TestForwardServeHalfClose uses clients that stop sending after the request.
+func TestForwardServeHalfClose(t *testing.T) {
+	closed := make(chan struct{}, 1)
+	addr := listen(t, func(conn net.Conn) {
+		request := make([]byte, 5)
+		_, _ = io.ReadFull(conn, request)
+		time.Sleep(100 * time.Millisecond)
+		_, _ = io.WriteString(conn, "response")
+		if string(request) == "stay\n" {
+			_, _ = io.Copy(io.Discard, conn)
+			closed <- struct{}{}
+		}
+	})
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.Handler = fakessm.Mux(addr)
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go f.Serve(ctx, l)
+	// The destination either closes the connection, or is disconnected later.
+	for _, request := range []string{"done\n", "stay\n"} {
+		conn, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, request)
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if b, err := io.ReadAll(conn); err != nil || string(b) != "response" {
+			t.Errorf("response to %q = %q, %v", request, b, err)
+		}
+	}
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		t.Error("the destination was not disconnected")
+	}
+}
+
+// TestDialSSHEndsWhileWriting checks that Close reports lost data.
+func TestDialSSHEndsWhileWriting(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(nil)(s)
+		s.Handler = func(_ context.Context, a *fakessm.Agent) string { <-a.In; return "" }
+	})
+	conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This is a single write to the session, which takes at least 30 ms.
+	if _, err := conn.Write(make([]byte, 30<<10)); err != nil {
+		t.Fatal(err)
+	}
+	<-conn.Done()
+	if err := conn.Close(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("Close = %v, want io.ErrUnexpectedEOF", err)
 	}
 }

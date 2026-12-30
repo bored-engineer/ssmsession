@@ -95,9 +95,13 @@ func newStreamConn(s *session, addr Addr) *Conn {
 		defer close(c.sent)
 		defer input.Close()
 		_, c.writeErr = io.Copy(onlyWriter{s.ch}, input)
-		if c.writeErr == io.ErrClosedPipe {
+		switch c.writeErr {
+		case io.ErrClosedPipe:
 			// The session ended while the copy was waiting for another write.
 			c.writeErr = nil
+		case io.EOF:
+			// The session ended before everything was sent.
+			c.writeErr = s.closedError()
 		}
 	}()
 	go func() {

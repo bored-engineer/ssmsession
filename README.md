@@ -91,7 +91,9 @@ Windows and macOS nodes outside of EC2.
 ## Limitations
 
 - Non-interactive commands have no stdin, and the agent treats their output as UTF-8: encode binary data.
-- Port forwarding has no half-close. The agent closes the destination once the client stops sending.
+- Port forwarding has no half-close. The agent closes the destination once the client stops sending. If a local client
+  of `Forwarder.Serve` does so, the destination isn't told, but its output is forwarded until it closes the connection or
+  sends nothing for 5 seconds. Agents up to 3.0.196.0 disconnect it immediately.
 - Forwarded connections share the flow control of their session. If one is not read from, the others stall once about
   4 MB of its data are waiting.
 - The agent does not say which connection it failed to establish, so `ErrConnectionRefused` may be attributed to
@@ -99,6 +101,10 @@ Windows and macOS nodes outside of EC2.
 - Agents up to 3.0.196.0 support one forwarded connection at a time. After an initial session to check the
   protocol, each `Dial` starts a fresh SSM session so delayed output cannot reach the next connection.
   `Forwarder.ID()` identifies the initial session. Newer agents multiplex connections over one session.
+- With these agents, connections use the `AWS-StartSSHSession` document, because `AWS-StartPortForwardingSession` doesn't
+  report when the destination closes the connection. The latter is still used if access to the former is denied, or if
+  `ForwardInput` has a `DocumentName` or `Parameters`. Set read deadlines in that case: reads otherwise block forever,
+  and later writes reach a new connection to the destination.
 - Check the error from `Close` when delivery matters. It reports unacknowledged writes and termination errors.
   A stream ending with a known gap in its output reports an error matching `io.ErrUnexpectedEOF`.
 - In ECS tasks, the agent disappears without a message if the destination of an SSH session refuses the connection. The

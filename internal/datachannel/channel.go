@@ -610,6 +610,13 @@ func (c *Channel) verifyLoop(ctx context.Context, activity uint64) {
 		err := c.cfg.Verify(vctx)
 		cancel()
 		if permanent := (permanentError{}); errors.As(err, &permanent) {
+			// The last output may have started to arrive in the meantime.
+			for c.blocked.Load() || c.activity.Load() != activity {
+				activity = c.activity.Load()
+				if c.sleep(ctx, verifyAfter[0]) != nil {
+					return
+				}
+			}
 			c.finish(err, "")
 			return
 		}

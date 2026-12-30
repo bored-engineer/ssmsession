@@ -96,9 +96,10 @@ func Mux(addr string) func(context.Context, *Agent) string {
 }
 
 // Basic mirrors the agent's BasicPortSession, connecting to addr. If once is
-// set it behaves as for SSH: the session ends with the connection.
+// set or the SSH document is used, the session ends with the connection.
 func Basic(addr string, once bool) func(context.Context, *Agent) string {
 	return func(ctx context.Context, a *Agent) string {
+		once := once || a.SSH
 		eof := make(chan struct{})
 		dial := func() (net.Conn, error) {
 			conn, err := net.Dial("tcp", addr)

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
@@ -46,6 +47,8 @@ type Server struct {
 	ResumeErr     error
 	ResumeExpired bool
 	TerminateErr  error
+	// DenyDocument is the name of a document StartSession denies access to.
+	DenyDocument string
 	// OnResume, if set, is called after a token was issued by ResumeSession.
 	OnResume func()
 
@@ -117,8 +120,13 @@ func (s *Server) StartSession(_ context.Context, in *ssm.StartSessionInput, _ ..
 	if in.Target == nil {
 		return nil, errors.New("missing target")
 	}
+	document := aws.ToString(in.DocumentName)
+	if document != "" && document == s.DenyDocument {
+		return nil, &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized to perform: ssm:StartSession"}
+	}
 	s.Started = append(s.Started, in)
 	a := &Agent{
+		SSH:     document == "AWS-StartSSHSession",
 		ID:      "user-" + uuid.NewString(),
 		s:       s,
 		In:      make(chan Payload, 10000),
@@ -225,6 +233,8 @@ type Payload struct {
 // Agent is the remote end of a session.
 type Agent struct {
 	ID string
+	// SSH reports whether the session was started with the SSH document.
+	SSH bool
 	// In receives payloads in order. It is closed when the session ends.
 	In chan Payload
 
@@ -353,9 +363,13 @@ func (a *Agent) shake() error {
 		a.mu.Unlock()
 		return nil
 	}
+	properties := a.s.Properties
+	if a.SSH {
+		properties = map[string]string{"portNumber": "22"} // it has no type
+	}
 	actions := []map[string]any{{
 		"ActionType":       "SessionType",
-		"ActionParameters": map[string]any{"SessionType": a.s.SessionType, "Properties": a.s.Properties},
+		"ActionParameters": map[string]any{"SessionType": a.s.SessionType, "Properties": properties},
 	}}
 	if a.s.KMSKeyID != "" {
 		params := map[string]string{"KMSKeyId": a.s.KMSKeyID}

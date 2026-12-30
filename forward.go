@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/smithy-go"
 	"github.com/bored-engineer/ssmsession/internal/message"
 	"github.com/xtaci/smux"
 )
@@ -22,6 +23,17 @@ import (
 // ErrConnectionRefused is returned by connections of a [Forwarder] if the agent
 // failed to connect to the destination.
 var ErrConnectionRefused = errors.New("ssmsession: the agent could not connect to the destination port")
+
+var (
+	// errRemoteClosed is returned by writes to a connection that the
+	// destination has closed.
+	errRemoteClosed = fmt.Errorf("ssmsession: the destination closed the connection: %w", io.ErrClosedPipe)
+	errKeepAlive    = errors.New("no data was received in time")
+)
+
+// halfCloseTimeout bounds how long [Forwarder.Serve] waits for more output once
+// the local side stopped sending.
+const halfCloseTimeout = 5 * time.Second
 
 // ForwardInput configures [Client.Forward].
 type ForwardInput struct {
@@ -75,7 +87,7 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 		params[k] = slices.Clone(v)
 	}
 	input := startInput(in.Target, document, in.Reason, params)
-	s, err := c.startForward(ctx, input)
+	s, err := c.startForward(ctx, input, "LocalPortForwarding")
 	if err != nil {
 		return nil, err
 	}
@@ -93,11 +105,15 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 			return nil, err
 		}
 		f.basic = newBasicForwarder(c, addr, input)
+		if in.DocumentName == "" && len(in.Parameters) == 0 {
+			f.basic.sshInput = startInput(in.Target, documentSSH, in.Reason, params)
+		}
 	}
 	return f, nil
 }
 
-func (c *Client) startForward(ctx context.Context, input *ssm.StartSessionInput) (*session, error) {
+// startForward starts a session and verifies the type of its port properties.
+func (c *Client) startForward(ctx context.Context, input *ssm.StartSessionInput, want string) (*session, error) {
 	s, err := c.start(ctx, input, message.Port)
 	if err != nil {
 		return nil, err
@@ -110,7 +126,7 @@ func (c *Client) startForward(ctx context.Context, input *ssm.StartSessionInput)
 	switch {
 	case err != nil:
 		err = fmt.Errorf("ssmsession: invalid port forwarding properties: %w", err)
-	case props.Type != "LocalPortForwarding":
+	case props.Type != want:
 		err = fmt.Errorf("ssmsession: document %q does not support port forwarding", *input.DocumentName)
 	case !s.agentNewerThan(versionDisconnectFlag):
 		err = fmt.Errorf("ssmsession: port forwarding needs agent 2.3.714.0 or later, not %q", s.Handshake().AgentVersion)
@@ -126,7 +142,7 @@ func (f *Forwarder) Done() <-chan struct{} {
 	if f.basic != nil {
 		return f.basic.ctx.Done()
 	}
-	return f.session.Done()
+	return f.mux.done
 }
 
 // Err reports why the forwarder stopped accepting connections.
@@ -136,6 +152,9 @@ func (f *Forwarder) Err() error {
 			return net.ErrClosed
 		}
 		return nil
+	}
+	if err := f.mux.failure(); err != nil {
+		return err
 	}
 	return f.session.Err()
 }
@@ -151,6 +170,9 @@ func (f *Forwarder) CloseReason() string {
 func (f *Forwarder) closedError() error {
 	if f.basic != nil {
 		return net.ErrClosed
+	}
+	if err := f.mux.failure(); err != nil {
+		return err
 	}
 	return f.session.closedError()
 }
@@ -176,7 +198,16 @@ func (f *Forwarder) Dial(ctx context.Context) (net.Conn, error) {
 // always closes l, and returns once ctx is done or the session has ended and
 // all forwarded connections are closed. l may be of any type, such as TCP or
 // Unix. Temporary errors of l, such as too many open files, are retried.
+//
+// The destination is not told if the local side only stops sending. Its output
+// is still forwarded until it closes the connection or sends nothing for 5
+// seconds. Agents without multiplexing disconnect it immediately instead, as
+// other connections have to wait for it.
 func (f *Forwarder) Serve(ctx context.Context, l net.Listener) error {
+	linger := halfCloseTimeout
+	if f.basic != nil {
+		linger = 0
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -219,43 +250,90 @@ func (f *Forwarder) Serve(ctx context.Context, l net.Listener) error {
 				return
 			}
 			defer remote.Close()
-			if err := proxy(ctx, local, remote); err != nil {
+			if err := proxy(ctx, local, remote, linger); err != nil {
 				f.client.opts.Logger.Warn("forwarding connection", "session_id", f.id, "error", err)
 			}
 		})
 	}
 }
 
-// proxy copies in both directions until either side is closed. The protocol
-// has no half-close: the agent closes the destination as soon as the client
-// stops sending.
-func proxy(ctx context.Context, local, remote net.Conn) error {
-	errc := make(chan error, 2)
+// proxy copies in both directions until the remote side is closed, or the local
+// side is and nothing was received for linger. The protocol has no half-close:
+// the agent closes the destination as soon as the client stops sending, so
+// remote stays open while there may be more output.
+func proxy(ctx context.Context, local, remote net.Conn, linger time.Duration) error {
+	up, down := make(chan error, 1), make(chan error, 1)
+	reader := &lingerReader{conn: remote, timeout: linger}
 	go func() {
 		_, err := io.Copy(remote, onlyReader{local})
-		errc <- err
+		up <- err
 	}()
 	go func() {
-		_, err := io.Copy(local, onlyReader{remote})
-		errc <- err
+		_, err := io.Copy(local, onlyReader{reader})
+		down <- err
 	}()
 	var err error
-	pending := 2
+	var upDone, downDone bool
 	select {
-	case err = <-errc:
-		pending--
+	case err = <-up:
+		upDone = true
+		// If the destination closed the connection, its last output may still
+		// be buffered.
+		if linger <= 0 || err != nil && !errors.Is(err, errRemoteClosed) {
+			break
+		}
+		reader.start()
+		select {
+		case <-down:
+			downDone = true
+			// Failing to write is expected if the local side is closed entirely.
+			if err == nil {
+				err = reader.err
+			}
+		case <-ctx.Done():
+		}
+	case err = <-down:
+		downDone = true
 	case <-ctx.Done():
 	}
 	_ = local.Close()
 	_ = remote.Close()
-	for ; pending > 0; pending-- {
-		<-errc
+	if !upDone {
+		<-up
+	}
+	if !downDone {
+		<-down
 	}
 	return err
 }
 
+// lingerReader limits the time each Read waits for data after start was called.
+type lingerReader struct {
+	conn    net.Conn
+	timeout time.Duration
+	started atomic.Bool
+	err     error // other than a timeout or io.EOF, valid once reading has ended
+}
+
+func (r *lingerReader) start() {
+	r.started.Store(true)
+	_ = r.conn.SetReadDeadline(time.Now().Add(r.timeout)) // for the current Read
+}
+
+func (r *lingerReader) Read(p []byte) (int, error) {
+	if r.started.Load() {
+		_ = r.conn.SetReadDeadline(time.Now().Add(r.timeout))
+	}
+	n, err := r.conn.Read(p)
+	if timeout := (net.Error)(nil); err != nil && err != io.EOF && !(errors.As(err, &timeout) && timeout.Timeout()) {
+		r.err = err
+	}
+	return n, err
+}
+
 // Close closes all connections and terminates their sessions. It reports
-// pending write failures even for connections the caller already closed.
+// pending write failures even for connections the caller already closed, unless
+// the destination had closed them.
 func (f *Forwarder) Close() error {
 	f.once.Do(func() {
 		if f.basic != nil {
@@ -278,20 +356,79 @@ type muxForwarder struct {
 	mu       sync.Mutex
 	conns    map[*muxConn]struct{}
 	writeErr error // first failure delivering accepted writes
+
+	done    chan struct{} // closed once no more connections can be opened
+	failErr error         // set if that is not because the session ended, valid once done is closed
+}
+
+func muxConfig(agentVersion string, reconnectTimeout time.Duration) *smux.Config {
+	cfg := smux.DefaultConfig()
+	// Keep-alives are data and would defeat the idle session timeout.
+	cfg.KeepAliveDisabled = newerThan(agentVersion, versionMuxNoKeepAlive)
+	// Nothing is received while the session is being resumed. The channel
+	// detects dead connections itself.
+	cfg.KeepAliveTimeout += max(reconnectTimeout, 0)
+	return cfg
 }
 
 func newMuxForwarder(s *session, addr Addr) (*muxForwarder, error) {
-	f := &muxForwarder{s: s, addr: addr, conns: make(map[*muxConn]struct{})}
-	cfg := smux.DefaultConfig()
-	// Keep-alives are data and would defeat the idle session timeout.
-	cfg.KeepAliveDisabled = s.agentNewerThan(versionMuxNoKeepAlive)
+	f := &muxForwarder{s: s, addr: addr, conns: make(map[*muxConn]struct{}), done: make(chan struct{})}
 	var err error
 	f.mux, err = smux.Client(&muxTransport{s: s, r: payloadReader{s: s, onFlag: func(flag message.FlagValue) {
 		if flag == message.ConnectToPortError {
 			f.refused.Add(1)
 		}
-	}}}, cfg)
-	return f, err
+	}}}, muxConfig(s.Handshake().AgentVersion, s.client.opts.ReconnectTimeout))
+	if err != nil {
+		return nil, err
+	}
+	go f.monitor()
+	return f, nil
+}
+
+// monitor closes done once the session ended or can't be used by smux anymore,
+// which may happen on its own.
+func (f *muxForwarder) monitor() {
+	defer close(f.done)
+	failed := make(chan error, 1)
+	go func() {
+		for {
+			// The agent never opens streams, so this waits for a failure.
+			stream, err := f.mux.AcceptStream()
+			if err != nil {
+				failed <- err
+				return
+			}
+			_ = stream.Close()
+		}
+	}()
+	select {
+	case <-f.s.Done():
+	case err := <-failed:
+		if f.closed.Load() {
+			<-f.s.Done() // the session is about to be closed too
+		} else if f.s.Err() == nil {
+			f.failErr = f.brokenError(err)
+		}
+	}
+}
+
+// failure returns why smux failed while the session is still open, if it did.
+func (f *muxForwarder) failure() error {
+	select {
+	case <-f.done:
+		return f.failErr
+	default:
+		return nil
+	}
+}
+
+// brokenError describes a failure of smux.
+func (f *muxForwarder) brokenError(err error) error {
+	if err == io.ErrClosedPipe {
+		err = errKeepAlive // the only reason for smux to close itself
+	}
+	return fmt.Errorf("ssmsession: multiplexing over session %s failed: %w: %w", f.s.id, err, io.ErrUnexpectedEOF)
 }
 
 func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
@@ -372,9 +509,18 @@ type muxTransport struct {
 	r payloadReader
 }
 
-func (t *muxTransport) Read(p []byte) (int, error)  { return t.r.Read(p) }
-func (t *muxTransport) Write(p []byte) (int, error) { return t.s.ch.Write(p) }
-func (t *muxTransport) Close() error                { return nil }
+func (t *muxTransport) Read(p []byte) (int, error) { return t.r.Read(p) }
+
+// Write replaces io.EOF, which smux uses for streams closed by the remote side.
+func (t *muxTransport) Write(p []byte) (int, error) {
+	n, err := t.s.ch.Write(p)
+	if err == io.EOF {
+		err = t.s.closedError()
+	}
+	return n, err
+}
+
+func (t *muxTransport) Close() error { return nil }
 
 type muxConn struct {
 	*smux.Stream
@@ -397,6 +543,7 @@ func newMuxConn(f *muxForwarder, stream *smux.Stream, refused int64) *muxConn {
 		// The pipe owns the write deadlines, including changes during a Write.
 		// io.Copy owns its buffer, so a timed-out caller may reuse its input.
 		_, err := io.Copy(onlyWriter{stream}, input)
+		err = c.streamWriteError(err)
 		c.mu.Lock()
 		c.writeErr = err
 		c.mu.Unlock()
@@ -405,7 +552,9 @@ func newMuxConn(f *muxForwarder, stream *smux.Stream, refused int64) *muxConn {
 		// responses. Only the local caller can release the read side.
 		<-c.closing
 		f.mu.Lock()
-		if err != nil && f.writeErr == nil {
+		// The destination may close a connection at any time. As with TCP, that
+		// only concerns the user of the connection.
+		if err != nil && err != errRemoteClosed && f.writeErr == nil {
 			f.writeErr = fmt.Errorf("ssmsession: forwarding data: %w", err)
 		}
 		delete(f.conns, c)
@@ -441,14 +590,34 @@ func (c *muxConn) readError(err error) error {
 		return nil
 	case c.closed.Load() || c.f.closed.Load():
 		return net.ErrClosed
+	case err == smux.ErrInvalidProtocol:
+		return c.f.brokenError(err)
 	case err != io.EOF && err != io.ErrClosedPipe:
 		return err
 	case c.f.s.Err() != nil:
 		return c.f.s.closedError()
+	case c.f.mux.IsClosed():
+		// Output may be missing, so this must not look like the end of it.
+		return c.f.brokenError(io.ErrClosedPipe)
 	case !c.read.Load() && c.f.refused.Load() != c.refused:
 		return ErrConnectionRefused
 	}
 	return err
+}
+
+// streamWriteError describes errors of writing to the stream.
+func (c *muxConn) streamWriteError(err error) error {
+	switch {
+	case err == io.EOF:
+		return errRemoteClosed
+	case err != io.ErrClosedPipe:
+		return err
+	case c.f.closed.Load():
+		return net.ErrClosed
+	case c.f.s.Err() != nil:
+		return c.f.s.closedError()
+	}
+	return c.f.brokenError(err)
 }
 
 func (c *muxConn) Write(p []byte) (int, error) {
@@ -509,6 +678,12 @@ type basicForwarder struct {
 	client *Client
 	addr   Addr
 	input  *ssm.StartSessionInput
+	// sshInput is preferred for connections, if set. With port forwarding
+	// documents these agents don't report that the destination closed the
+	// connection, and silently reconnect if there is more input. With the SSH
+	// document they end the session. It is protected by slot.
+	sshInput *ssm.StartSessionInput
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	slot   chan struct{} // held from session start through connection cleanup
@@ -539,7 +714,7 @@ func (f *basicForwarder) dial(ctx context.Context) (net.Conn, error) {
 	defer cancel()
 	stop := context.AfterFunc(f.ctx, cancel)
 	defer stop()
-	s, err := f.client.startForward(ctx, f.input)
+	s, err := f.start(ctx)
 	if err != nil {
 		<-f.slot
 		if f.ctx.Err() != nil {
@@ -564,6 +739,21 @@ func (f *basicForwarder) dial(ctx context.Context) (net.Conn, error) {
 	// runs immediately and releases the slot after terminating the session.
 	c.stop = context.AfterFunc(f.ctx, c.close)
 	return c, nil
+}
+
+// start starts the session of a connection. Policies may only allow the port
+// forwarding document, which works except for the end of the connection.
+func (f *basicForwarder) start(ctx context.Context) (*session, error) {
+	if f.sshInput != nil {
+		s, err := f.client.startForward(ctx, f.sshInput, "")
+		if apiErr := smithy.APIError(nil); !errors.As(err, &apiErr) || apiErr.ErrorCode() != "AccessDeniedException" {
+			return s, err
+		}
+		f.client.opts.Logger.Warn("falling back to a document that does not report closed connections",
+			"denied", documentSSH, "document", *f.input.DocumentName, "error", err)
+		f.sshInput = nil
+	}
+	return f.client.startForward(ctx, f.input, "LocalPortForwarding")
 }
 
 func (f *basicForwarder) close() error {

@@ -97,6 +97,7 @@ func New(cfg aws.Config, optFns ...func(*Options)) *Client {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
+	opts.ReconnectTimeout = cmp.Or(opts.ReconnectTimeout, time.Minute)
 	return &Client{opts: opts, region: cfg.Region, creds: cfg.Credentials, signer: v4.NewSigner()}
 }
 
