@@ -139,6 +139,48 @@ func TestRunFlagValidation(t *testing.T) {
 	}
 }
 
+func TestJoinCommand(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"uname"}, "uname"},
+		{[]string{"echo a | wc"}, "echo a | wc"},
+		{[]string{"uname", "-a"}, "uname -a"},
+		{[]string{"sh", "-c", "echo a | wc"}, "sh -c 'echo a | wc'"},
+		{[]string{"echo", ""}, "echo ''"},
+		{[]string{"echo", "#x", `a\b`, `"q"`}, `echo '#x' 'a\b' '"q"'`},
+		{[]string{"echo", `it's "a\b"`}, `echo "it's \"a\\b\""`},
+		// These have no meaning to the agent, but may have to PowerShell.
+		{[]string{"echo", "$env:PATH", "|", "sort"}, "echo $env:PATH | sort"},
+		{[]string{`C:\x.exe`, "-v"}, `C:\x.exe -v`},
+	} {
+		if got := joinCommand(tc.args); got != tc.want {
+			t.Errorf("joinCommand(%q) = %s, want %s", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestRegionFromStreamURL(t *testing.T) {
+	const path = "/v1/data-channel/s-1?role=publish_subscribe"
+	for host, want := range map[string]string{
+		"ssmmessages.us-west-2.amazonaws.com":               "us-west-2",
+		"ssmmessages-fips.us-gov-west-1.amazonaws.com":      "us-gov-west-1",
+		"ssmmessages.cn-north-1.amazonaws.com.cn":           "cn-north-1",
+		"vpce-1-a.ssmmessages.eu-west-1.vpce.amazonaws.com": "eu-west-1",
+		"127.0.0.1:1234":          "",
+		"ssmmessages":             "",
+		"ssmmessages.example.com": "",
+	} {
+		if got := regionFromStreamURL("wss://" + host + path); got != want {
+			t.Errorf("regionFromStreamURL(%q) = %q, want %q", host, got, want)
+		}
+	}
+	if got := regionFromStreamURL(""); got != "" {
+		t.Errorf("regionFromStreamURL of no URL = %q", got)
+	}
+}
+
 func TestParseForwardArgs(t *testing.T) {
 	good := []struct {
 		local, remote string
@@ -147,6 +189,7 @@ func TestParseForwardArgs(t *testing.T) {
 		{"8080", "80", forwardSpec{"127.0.0.1:8080", "", 80}},
 		{"0", "80", forwardSpec{"127.0.0.1:0", "", 80}},
 		{":8080", "80", forwardSpec{":8080", "", 80}},
+		{"*:8080", "80", forwardSpec{":8080", "", 80}},
 		{"127.0.0.1:8080", "db.internal:5432", forwardSpec{"127.0.0.1:8080", "db.internal", 5432}},
 		{"[::1]:8080", "[fd00::1]:5432", forwardSpec{"[::1]:8080", "fd00::1", 5432}},
 	}
@@ -178,6 +221,8 @@ func TestParseForwardSpec(t *testing.T) {
 		{"8080:80", forwardSpec{"127.0.0.1:8080", "", 80}},
 		{"0:80", forwardSpec{"127.0.0.1:0", "", 80}},
 		{":8080:80", forwardSpec{":8080", "", 80}},
+		{"*:8080:80", forwardSpec{":8080", "", 80}},
+		{"*:8080:db.internal:5432", forwardSpec{":8080", "db.internal", 5432}},
 		{"127.0.0.1:8080:80", forwardSpec{"127.0.0.1:8080", "", 80}},
 		{"[::1]:8080:80", forwardSpec{"[::1]:8080", "", 80}},
 		{"8080:db.internal:5432", forwardSpec{"127.0.0.1:8080", "db.internal", 5432}},
@@ -233,7 +278,7 @@ func TestExecEndToEnd(t *testing.T) {
 		"--param", "foo=baz",
 		"--fast",
 		"-v",
-		"i-0123456789abcdef0", "uname", "-a",
+		"i-0123456789abcdef0", "sh", "-c", "uname -a | wc",
 	})
 	var exit *ssmsession.ExitError
 	if !errors.As(err, &exit) || exit.Code != 7 {
@@ -252,7 +297,7 @@ func TestExecEndToEnd(t *testing.T) {
 	if aws.ToString(req.DocumentName) != "CustomDoc" || aws.ToString(req.Reason) != "audit" {
 		t.Fatalf("StartSession doc=%q reason=%q", aws.ToString(req.DocumentName), aws.ToString(req.Reason))
 	}
-	if !slices.Equal(req.Parameters["command"], []string{"uname -a"}) {
+	if !slices.Equal(req.Parameters["command"], []string{"sh -c 'uname -a | wc'"}) {
 		t.Fatalf("command param = %v", req.Parameters["command"])
 	}
 	if !slices.Equal(req.Parameters["foo"], []string{"bar", "baz"}) {

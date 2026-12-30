@@ -212,7 +212,7 @@ func parseForwardSpec(s string) (forwardSpec, error) {
 			}, nil
 		case err0 != nil && err1 == nil:
 			return forwardSpec{
-				local:      net.JoinHostPort(parts[0], strconv.Itoa(secondPort)),
+				local:      net.JoinHostPort(bindHost(parts[0]), strconv.Itoa(secondPort)),
 				remotePort: remotePort,
 			}, nil
 		default:
@@ -228,7 +228,7 @@ func parseForwardSpec(s string) (forwardSpec, error) {
 			return forwardSpec{}, fmt.Errorf("invalid forward spec %q: remote port: %w", s, err)
 		}
 		return forwardSpec{
-			local:      net.JoinHostPort(parts[0], strconv.Itoa(localPort)),
+			local:      net.JoinHostPort(bindHost(parts[0]), strconv.Itoa(localPort)),
 			remoteHost: parts[2],
 			remotePort: remotePort,
 		}, nil
@@ -248,7 +248,15 @@ func normalizeLocalAddr(local string) (string, error) {
 	if _, err := parsePort(portStr, true); err != nil {
 		return "", err
 	}
-	return net.JoinHostPort(host, portStr), nil
+	return net.JoinHostPort(bindHost(host), portStr), nil
+}
+
+// bindHost accepts "*" for all interfaces, as OpenSSH does.
+func bindHost(host string) string {
+	if host == "*" {
+		return ""
+	}
+	return host
 }
 
 func splitForwardSpec(s string) ([]string, error) {

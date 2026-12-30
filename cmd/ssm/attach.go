@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -158,6 +160,8 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		opts.profile == "" && opts.region == "" && target == "" {
 		client = ssmsession.New(aws.Config{}, a.clientOptions(opts)...)
 	} else {
+		// The session only exists in the region of its URL.
+		opts.region = cmp.Or(opts.region, regionFromStreamURL(streamURL))
 		client, err = a.client(ctx, opts)
 		if err != nil {
 			return err
@@ -207,7 +211,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 	default:
 		fd, isTTY := terminalFD(a.stdin)
 		if isTTY {
-			in.Cols, in.Rows, _ = term.GetSize(fd)
+			in.Cols, in.Rows, _ = term.GetSize(a.sizeFD(fd))
 		}
 		sh, err := client.AttachShell(ctx, in)
 		if err != nil {
@@ -219,6 +223,24 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		}
 		return a.serveShell(ctx, sh, isTTY, fd, in.Cols, in.Rows, eofSeq)
 	}
+}
+
+var regionLabel = regexp.MustCompile(`^[a-z]{2,4}(-[a-z]+)+-[0-9]+$`)
+
+// regionFromStreamURL returns the region of hosts such as
+// ssmmessages.us-east-1.amazonaws.com, including FIPS and VPC endpoints.
+func regionFromStreamURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	labels := strings.Split(strings.ToLower(u.Hostname()), ".")
+	for i, label := range labels[:len(labels)-1] {
+		if (label == "ssmmessages" || label == "ssmmessages-fips") && regionLabel.MatchString(labels[i+1]) {
+			return labels[i+1]
+		}
+	}
+	return ""
 }
 
 func hasPresignedSig(raw string) bool {

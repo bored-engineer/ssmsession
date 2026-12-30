@@ -22,16 +22,17 @@ func watchResize(ctx context.Context, done <-chan struct{}, fd, cols, rows int, 
 	signal.Notify(ch, syscall.SIGWINCH)
 	defer signal.Stop(ch)
 	for {
+		// The size may have changed while the session was starting.
+		c, r, err := term.GetSize(fd)
+		if err == nil && (c != cols || r != rows) && resize(c, r) == nil {
+			cols, rows = c, r
+		}
 		select {
 		case <-done:
 			return
 		case <-ctx.Done():
 			return
 		case <-ch:
-		}
-		c, r, err := term.GetSize(fd)
-		if err == nil && (c != cols || r != rows) && resize(c, r) == nil {
-			cols, rows = c, r
 		}
 	}
 }

@@ -266,7 +266,7 @@ func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) err
 	}
 	fd, isTTY := terminalFD(a.stdin)
 	if isTTY {
-		in.Cols, in.Rows, _ = term.GetSize(fd)
+		in.Cols, in.Rows, _ = term.GetSize(a.sizeFD(fd))
 	}
 	sh, err := client.Shell(ctx, in)
 	if err != nil {
@@ -291,7 +291,10 @@ func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, 
 			return errors.Join(err, sh.Close())
 		}
 		defer term.Restore(fd, state)
-		go watchResize(pipeCtx, sh.Done(), fd, cols, rows, func(c, r int) error {
+		if out, ok := terminalFD(a.stdout); ok {
+			defer enableTerminalOutput(out)()
+		}
+		go watchResize(pipeCtx, sh.Done(), a.sizeFD(fd), cols, rows, func(c, r int) error {
 			return sh.Resize(pipeCtx, c, r)
 		})
 	}
@@ -320,7 +323,9 @@ func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) erro
 		fmt.Fprintln(a.stderr, "Usage: ssm exec [flags] <target> <command...>")
 		fmt.Fprintln(a.stderr)
 		fmt.Fprintln(a.stderr, "On Linux and macOS the agent executes the command directly without a shell;")
-		fmt.Fprintln(a.stderr, "wrap it in sh -c for shell features such as pipes or redirects.")
+		fmt.Fprintln(a.stderr, "wrap it in sh -c '...' for shell features such as pipes or redirects.")
+		fmt.Fprintln(a.stderr, "A command given as a single argument is sent as is. Otherwise, arguments after")
+		fmt.Fprintln(a.stderr, "the first are quoted if needed, so that the agent does not split them again.")
 		fmt.Fprintln(a.stderr)
 		fs.PrintDefaults()
 	}
@@ -338,7 +343,7 @@ func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) erro
 	if timeout < 0 {
 		return fmt.Errorf("invalid --timeout %v: must not be negative", timeout)
 	}
-	target, command := pos[0], strings.Join(pos[1:], " ")
+	target, command := pos[0], joinCommand(pos[1:])
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -437,8 +442,42 @@ func (a *app) pipe(ctx context.Context, rw io.ReadWriteCloser, inputEnded func()
 	return errors.Join(err, rw.Close())
 }
 
-func terminalFD(r io.Reader) (int, bool) {
-	f, ok := r.(*os.File)
+// joinCommand undoes the shell-like splitting that agents on Linux and macOS
+// apply to non-interactive commands. The first argument is left alone, because
+// it may be a whole command line, and PowerShell doesn't run quoted names.
+func joinCommand(args []string) string {
+	words := []string{args[0]}
+	for _, arg := range args[1:] {
+		words = append(words, quoteArg(arg))
+	}
+	return strings.Join(words, " ")
+}
+
+// quoteArg quotes only what the agent would otherwise change, as PowerShell
+// gives a meaning to quotes too.
+func quoteArg(s string) string {
+	switch {
+	case s != "" && !strings.ContainsAny(s, " \t\r\n\"'\\#"):
+		return s
+	case !strings.Contains(s, "'"):
+		return "'" + s + "'"
+	default:
+		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+	}
+}
+
+// sizeFD returns the terminal to query for its size. Windows only reports it for
+// output handles.
+func (a *app) sizeFD(stdin int) int {
+	if out, ok := terminalFD(a.stdout); ok {
+		return out
+	}
+	return stdin
+}
+
+// terminalFD returns the descriptor of a stream, and whether it is a terminal.
+func terminalFD(stream any) (int, bool) {
+	f, ok := stream.(*os.File)
 	if !ok {
 		return 0, false
 	}

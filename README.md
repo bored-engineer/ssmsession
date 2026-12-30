@@ -54,6 +54,7 @@ ssm shell i-0123456789abcdef0
 
 # Non-interactive command with separate stderr and exit code
 ssm exec i-0123456789abcdef0 uname -a
+ssm exec i-0123456789abcdef0 sh -c 'ps aux | wc -l'
 
 # Port forwarding (two-arg form or repeatable SSH-style -L specs)
 ssm forward i-0123456789abcdef0 8080 80
@@ -124,6 +125,9 @@ Each minimum was verified against the preceding release (except 3.1.1260.0 for r
 **Commands**
 - Non-interactive commands have no stdin, and the agent treats output as UTF-8 (encode binary data, e.g. with base64).
 - On Linux and macOS, the agent splits non-interactive commands with shell-like quoting and runs them directly without a shell; wrap in `sh -c '...'` for pipes, redirects, or expansion. On Windows, commands run through PowerShell.
+
+**Attaching**
+- The session must not have had a client before. The agent numbers messages from the start of a session, so another client can't take over.
 
 **Port forwarding**
 - **No half-close:** the agent closes the destination as soon as the client stops sending. When a local client of `Forwarder.Serve` half-closes, output continues to be forwarded until the destination closes or stays idle for `ForwardInput.HalfCloseTimeout` (default `5s`; agents up to 3.0.196.0 disconnect immediately).

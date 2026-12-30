@@ -13,6 +13,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/spf13/pflag v1.1.0
 	github.com/xtaci/smux v1.5.50
+	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
 )
 
@@ -27,5 +28,4 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.4 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.4 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.4 // indirect
-	golang.org/x/sys v0.51.0 // indirect
 )
