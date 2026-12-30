@@ -356,3 +356,15 @@ func TestConnWriteAfterDoneAndDeadlinesAfterClose(t *testing.T) {
 		t.Errorf("mux SetWriteDeadline after Close = %v, want net.ErrClosed", err)
 	}
 }
+
+func TestForwardWriteAfterRemoteFIN(t *testing.T) {
+	_, f, l, ctx := forwardTo(t)
+	conn, dest := dialPair(t, ctx, f, l)
+	_ = dest.Close()
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("Read = %v, want EOF", err)
+	}
+	if n, err := conn.Write([]byte("late")); n != 0 || !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("Write after remote FIN = %d, %v", n, err)
+	}
+}

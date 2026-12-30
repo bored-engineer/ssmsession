@@ -265,3 +265,61 @@ func TestMuxInvalidVersionFINNotEOF(t *testing.T) {
 		t.Errorf("Read = %v, want io.ErrUnexpectedEOF", err)
 	}
 }
+
+// Flood a stream without reading from it. Once both receive buffers fill,
+// acknowledgements for the reverse direction are stuck behind that output.
+func TestMuxCloseReleasesFlowControl(t *testing.T) {
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.SessionType, srv.Properties = message.Port, fakessm.PortProperties
+	flooded := make(chan struct{})
+	srv.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+		select {
+		case <-ctx.Done():
+			return ""
+		case syn := <-a.In:
+			frame := make([]byte, muxHeaderSize+32768)
+			frame[0], frame[1] = muxVersion, muxPSH
+			binary.LittleEndian.PutUint16(frame[2:], 32768)
+			copy(frame[4:8], syn.Data[4:8])
+			for range smux.DefaultConfig().MaxReceiveBuffer / 32768 {
+				a.Send(message.Output, frame)
+			}
+			for range 1100 {
+				a.Send(message.Output, frame[:1])
+			}
+		}
+		close(flooded)
+		<-ctx.Done()
+		return ""
+	}
+	client := New(aws.Config{}, func(o *Options) {
+		o.SSM, o.SendInterval, o.CloseTimeout = srv, 0, 2*time.Second
+	})
+	f, err := client.Forward(t.Context(), &ForwardInput{Target: "i-1", Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	conn, err := f.Dial(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-flooded
+	_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+	n, err := conn.Write(make([]byte, 2<<20))
+	if n == 0 || err == nil {
+		t.Fatalf("expected a stalled write, got %d, %v", n, err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-conn.(*muxConn).sent:
+	case <-time.After(3 * time.Second):
+		t.Error("unread output blocked delivery after Close")
+	}
+	if err := f.Close(); err != nil {
+		t.Error(err)
+	}
+}

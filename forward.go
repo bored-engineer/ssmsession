@@ -861,7 +861,7 @@ func newMuxConn(f *muxForwarder, stream *smux.Stream, state *muxStream) *muxConn
 		// Errors of input only mean that it was closed, nothing was lost.
 		err := c.streamWriteError(w.err)
 		c.mu.Lock()
-		c.writeErr = err
+		c.writeErr = cmp.Or(err, c.writeErr)
 		c.mu.Unlock()
 		_ = input.Close()
 		// A remote FIN stops writes, but stream.Close also discards unread
@@ -980,6 +980,13 @@ func (c *muxConn) Write(p []byte) (int, error) {
 	if c.closed.Load() || c.f.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	// The pipe would still accept data that the stream can't send anymore.
+	if ended, _ := c.f.conn.ended(c.state); ended {
+		c.mu.Lock()
+		c.writeErr = cmp.Or(c.writeErr, errRemoteClosed) // for Close
+		c.mu.Unlock()
+		return 0, errRemoteClosed
+	}
 	n, err := c.writer.Write(p)
 	if err != nil && (c.closed.Load() || c.f.closed.Load()) {
 		err = net.ErrClosed
@@ -1011,7 +1018,18 @@ func (c *muxConn) Close() error {
 	err := c.writeErr
 	c.mu.Unlock()
 	close(c.closing)
+	go c.discard()
 	return errors.Join(err, c.writer.Close())
+}
+
+// discard reads until the stream is closed, which happens once accepted writes
+// were sent. Unread data would otherwise fill the receive buffer of smux, which
+// can block the acknowledgements that sending depends on.
+func (c *muxConn) discard() {
+	c.readMu.Lock() // wait for the current Read
+	defer c.readMu.Unlock()
+	_ = c.Stream.SetReadDeadline(time.Time{})
+	_, _ = io.Copy(io.Discard, onlyReader{c.Stream})
 }
 
 func (c *muxConn) SetReadDeadline(t time.Time) error {
