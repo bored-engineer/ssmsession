@@ -112,6 +112,8 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 
 	var parsed attachSessionJSON
 	var jsonBytes []byte
+	explicitJSON := fromFile != "" || rawJSON != ""
+	explicitIDOnly := !explicitJSON && sessionID != "" && streamURL == "" && tokenValue == ""
 	switch {
 	case fromFile != "":
 		var err error
@@ -120,7 +122,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		}
 	case rawJSON != "":
 		jsonBytes = []byte(rawJSON)
-	case sessionID == "" && (streamURL == "" || tokenValue == "") && os.Getenv("SSM_SESSION_JSON") != "":
+	case !explicitIDOnly && streamURL == "" && tokenValue == "" && os.Getenv("SSM_SESSION_JSON") != "":
 		jsonBytes = []byte(os.Getenv("SSM_SESSION_JSON"))
 	}
 	if len(jsonBytes) > 0 {
@@ -130,15 +132,19 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		}
 	}
 
-	if sessionID == "" {
-		if streamURL != "" {
-			sessionID = parsed.SessionID
-		} else {
-			sessionID = cmp.Or(parsed.SessionID, os.Getenv("SSM_SESSION_ID"))
-		}
+	switch {
+	case explicitJSON:
+		sessionID = cmp.Or(sessionID, parsed.SessionID)
+		streamURL = cmp.Or(streamURL, parsed.StreamURL)
+		tokenValue = cmp.Or(tokenValue, parsed.TokenValue)
+	case explicitIDOnly:
+	case streamURL != "":
+		tokenValue = cmp.Or(tokenValue, os.Getenv("SSM_TOKEN_VALUE"))
+	default:
+		sessionID = cmp.Or(sessionID, parsed.SessionID, os.Getenv("SSM_SESSION_ID"))
+		streamURL = cmp.Or(streamURL, parsed.StreamURL, os.Getenv("SSM_STREAM_URL"))
+		tokenValue = cmp.Or(tokenValue, parsed.TokenValue, os.Getenv("SSM_TOKEN_VALUE"))
 	}
-	streamURL = cmp.Or(streamURL, parsed.StreamURL, os.Getenv("SSM_STREAM_URL"))
-	tokenValue = cmp.Or(tokenValue, parsed.TokenValue, os.Getenv("SSM_TOKEN_VALUE"))
 	target = cmp.Or(target, parsed.Target)
 
 	if (streamURL == "" || tokenValue == "") && sessionID == "" {

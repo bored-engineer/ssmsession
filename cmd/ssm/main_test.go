@@ -524,6 +524,8 @@ func TestAttachFromFileAndForwardEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Setenv("SSM_STREAM_URL", "wss://stale.example.com/v1/data-channel/stale")
+	t.Setenv("SSM_TOKEN_VALUE", "stale-token")
 	stderrR, stderrW := io.Pipe()
 	a, _ := newTestApp(srv, strings.NewReader(""), io.Discard, stderrW)
 	ctx, cancel := context.WithCancel(t.Context())
