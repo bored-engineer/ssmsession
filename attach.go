@@ -57,7 +57,8 @@ func (c *Client) AttachShell(ctx context.Context, in *AttachInput) (*Shell, erro
 	sh := &Shell{session: s, r: payloadReader{s: s}}
 	if in.Cols > 0 && in.Rows > 0 {
 		if err := sh.Resize(ctx, in.Cols, in.Rows); err != nil && s.ch.Err() != io.EOF {
-			return nil, errors.Join(err, s.Close())
+			s.release()
+			return nil, err
 		}
 	}
 	return sh, nil
@@ -87,17 +88,16 @@ func (c *Client) AttachForward(ctx context.Context, in *AttachInput) (*Forwarder
 		return nil, err
 	}
 	if !s.agentNewerThan(versionMux) {
-		return nil, errors.Join(
-			fmt.Errorf("ssmsession: attaching to port forwarding requires agent 3.0.222.0 or later, not %q",
-				s.Handshake().AgentVersion),
-			s.Close(),
-		)
+		s.release()
+		return nil, fmt.Errorf("ssmsession: attaching to port forwarding requires agent 3.0.222.0 or later, not %q",
+			s.Handshake().AgentVersion)
 	}
 	port, _ := strconv.Atoi(props.PortNumber)
 	addr := Addr{Target: in.Target, Host: props.Host, Port: port}
 	mux, err := newMuxForwarder(s, addr)
 	if err != nil {
-		return nil, errors.Join(err, s.Close())
+		s.release()
+		return nil, err
 	}
 	return &Forwarder{
 		session: s,
@@ -130,7 +130,8 @@ func (c *Client) attachPort(ctx context.Context, in *AttachInput, want string) (
 		err = fmt.Errorf("ssmsession: attached session does not support port forwarding (port type %q, want %q)", props.Type, want)
 	}
 	if err != nil {
-		return nil, portProperties{}, errors.Join(err, s.Close())
+		s.release()
+		return nil, portProperties{}, err
 	}
 	return s, props, nil
 }
@@ -169,10 +170,8 @@ func (c *Client) attach(ctx context.Context, in *AttachInput, want ...message.Se
 			return s, nil
 		}
 	}
-	return nil, errors.Join(
-		fmt.Errorf("ssmsession: attached session has unexpected type %q", got),
-		s.Close(),
-	)
+	s.release()
+	return nil, fmt.Errorf("ssmsession: attached session has unexpected type %q", got)
 }
 
 func isPresignedURL(raw string) bool {

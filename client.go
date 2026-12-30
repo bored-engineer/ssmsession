@@ -338,6 +338,12 @@ func (s *session) Close() error {
 	return s.closeErr
 }
 
+// release disconnects without ending the session. It is used instead of Close
+// to reject a session that was not started by the client.
+func (s *session) release() {
+	s.closeOnce.Do(func() { _ = s.ch.Close() })
+}
+
 // discardOutput receives until ctx or the session ends. Acknowledgements are
 // queued behind output, so they are not seen while nothing receives it.
 func (s *session) discardOutput(ctx context.Context) {

@@ -524,3 +524,46 @@ func TestAttachToSessionInUse(t *testing.T) {
 		t.Errorf("Terminated = %v, want none", srv.Terminated)
 	}
 }
+
+// A completed handshake doesn't mean the caller can use the session. Rejecting
+// it must neither invoke TerminateSession nor send the Port termination flag.
+func TestAttachRejectedAfterHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		typ     message.SessionType
+		props   any
+		version string
+	}{
+		{"wrong session", message.StandardStream, nil, "3.3.0.0"},
+		{"wrong port type", message.Port, map[string]string{"portNumber": "22"}, "3.3.0.0"},
+		{"old agent", message.Port, fakessm.PortProperties, "3.0.196.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := fakessm.New()
+			defer srv.Close()
+			srv.SessionType, srv.Properties, srv.AgentVersion = tc.typ, tc.props, tc.version
+			srv.Handler = func(ctx context.Context, _ *fakessm.Agent) string {
+				<-ctx.Done()
+				return ""
+			}
+			out, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String(target)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = attachTestClient(srv).AttachForward(t.Context(), &ssmsession.AttachInput{SessionID: *out.SessionId})
+			if err == nil {
+				t.Fatal("accepted incompatible session")
+			}
+			if n := terminated(srv); n != 0 {
+				t.Errorf("terminated %d sessions", n)
+			}
+			select {
+			case p, ok := <-srv.Agent().In:
+				if ok {
+					t.Errorf("sent unexpected payload %v", p)
+				}
+			default:
+			}
+		})
+	}
+}
