@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -470,5 +471,41 @@ func TestAttachDetachedSSHCloseDisconnects(t *testing.T) {
 	defer srv.Lock()()
 	if len(srv.Terminated) != 0 {
 		t.Errorf("Terminated = %v, want no API calls", srv.Terminated)
+	}
+}
+
+func TestAttachToSessionInUse(t *testing.T) {
+	t.Parallel()
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.Handler = fakessm.Echo
+	owner, err := attachTestClient(srv).Shell(t.Context(), &ssmsession.ShellInput{Target: "i-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(owner, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(owner, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	resumed := make(chan struct{})
+	srv.OnResume = sync.OnceFunc(func() { close(resumed) })
+	go func() {
+		<-resumed
+		for range 20 { // the connection is established some time after this
+			time.Sleep(50 * time.Millisecond)
+			srv.Agent().Send(message.Output, []byte("y"))
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	_, err = attachTestClient(srv).AttachShell(ctx, &ssmsession.AttachInput{SessionID: owner.ID()})
+	if err == nil || !strings.Contains(err.Error(), "already had another client") {
+		t.Errorf("AttachShell = %v", err)
+	}
+	defer srv.Lock()()
+	if len(srv.Terminated) != 0 {
+		t.Errorf("Terminated = %v, want none", srv.Terminated)
 	}
 }

@@ -129,7 +129,7 @@ Each minimum was verified against the preceding release (except 3.1.1260.0 for r
 - On Linux and macOS, the agent splits non-interactive commands with shell-like quoting and runs them directly without a shell; wrap in `sh -c '...'` for pipes, redirects, or expansion. On Windows, commands run through PowerShell.
 
 **Attaching**
-- The session must not have had a client before. The agent numbers messages from the start of a session, so another client can't take over.
+- The session must not have had a client before. The agent numbers messages from the start of a session, so another client can't take over. Attaching fails once the agent sends something, but waits for as long as the session is idle.
 
 **Port forwarding**
 - **No half-close:** the agent closes the destination as soon as the client stops sending. When a local client of `Forwarder.Serve` half-closes, output continues to be forwarded until the destination closes or stays idle for `ForwardInput.HalfCloseTimeout` (default `5s`; agents up to 3.0.196.0 disconnect immediately).

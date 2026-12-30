@@ -693,3 +693,47 @@ func TestForwardReportsRefusedConnections(t *testing.T) {
 		t.Errorf("stderr = %q", stderr.String())
 	}
 }
+
+func TestAttachHint(t *testing.T) {
+	defer func(d time.Duration) { attachHintDelay = d }(attachHintDelay)
+	attachHintDelay = 100 * time.Millisecond
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.Handler = fakessm.Echo
+	owner, _ := newTestApp(srv, nil, io.Discard, io.Discard)
+	client, err := owner.newClient(t.Context(), &commonOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := client.Shell(t.Context(), &ssmsession.ShellInput{Target: "i-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr lockedBuffer
+	a, _ := newTestApp(srv, strings.NewReader(""), io.Discard, &stderr)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := a.run(ctx, []string{"attach", sh.ID()}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("run = %v", err)
+	}
+	if !strings.Contains(stderr.String(), "still waiting") {
+		t.Errorf("stderr = %q", stderr.String())
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

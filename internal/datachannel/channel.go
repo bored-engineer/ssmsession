@@ -50,6 +50,9 @@ const (
 	maxBackoff   = 5 * time.Second
 	// A connection that lived this long resets the reconnect backoff.
 	healthyAfter = 10 * time.Second
+	// The agent resends the first message at least once per second until it is
+	// acknowledged. If only later ones arrive for this long, it already was.
+	firstMessageTimeout = 5 * time.Second
 )
 
 // verifyAfter are the delays after which a resumed connection that received
@@ -62,6 +65,9 @@ var (
 	// ErrUnacknowledged is returned when the agent stops acknowledging
 	// messages for longer than [Config.ResendTimeout].
 	ErrUnacknowledged = errors.New("datachannel: timed out waiting for acknowledgement")
+	// ErrNotFirst is returned if the session already had another client. The
+	// agent doesn't repeat what that client has acknowledged.
+	ErrNotFirst = errors.New("datachannel: the session already had another client, which can't be replaced")
 )
 
 type permanentError struct{ error }
@@ -177,6 +183,8 @@ type Channel struct {
 	once   sync.Once
 	err    error // valid once done is closed
 	reason string
+
+	missedFirst *time.Timer // started by the read loop, see firstMessageTimeout
 }
 
 // Open connects and waits for the handshake to complete. ctx only governs
@@ -572,6 +580,7 @@ func (c *Channel) serve(t Transport, resumed bool) error {
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer func() {
+		c.stopExpectingFirst() // it can't arrive while disconnected
 		c.mu.Lock()
 		c.transport = nil
 		c.mu.Unlock()
@@ -860,12 +869,15 @@ func (c *Channel) handleOutput(m *message.Message) error {
 		c.ack(m)
 		return nil
 	case ahead > reorderWindow:
+		c.expectFirst()
 		return nil // the agent will retransmit it
 	case ahead > 0:
+		c.expectFirst()
 		c.reorder[m.SequenceNumber] = m
 		c.ack(m)
 		return nil
 	}
+	c.stopExpectingFirst()
 	c.activity.Add(1)
 	c.ack(m)
 	for ok := true; ok; m, ok = c.reorder[c.expected] {
@@ -876,6 +888,20 @@ func (c *Channel) handleOutput(m *message.Message) error {
 		}
 	}
 	return nil
+}
+
+// expectFirst is called for messages that arrive after a missing one.
+func (c *Channel) expectFirst() {
+	if c.expected == 0 && c.missedFirst == nil {
+		c.missedFirst = time.AfterFunc(firstMessageTimeout, func() { c.finish(ErrNotFirst, "") })
+	}
+}
+
+func (c *Channel) stopExpectingFirst() {
+	if c.missedFirst != nil {
+		c.missedFirst.Stop()
+		c.missedFirst = nil
+	}
 }
 
 func (c *Channel) ack(m *message.Message) {

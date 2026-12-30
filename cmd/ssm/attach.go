@@ -27,6 +27,8 @@ type attachSessionJSON struct {
 	Session    *attachSessionJSON `json:"Session"`
 }
 
+var attachHintDelay = 10 * time.Second
+
 func parseAttachJSON(data []byte) (attachSessionJSON, error) {
 	var raw attachSessionJSON
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -182,9 +184,16 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		Detach:           detach,
 	}
 
+	// The agent doesn't say that a session had a client before, it stays silent.
+	hint := time.AfterFunc(attachHintDelay, func() {
+		fmt.Fprintln(a.stderr, "ssm: still waiting for the agent. Sessions that already had a client can't be attached to.")
+	})
+	defer hint.Stop()
+
 	switch {
 	case asSSH:
 		conn, err := client.AttachSSH(ctx, in)
+		hint.Stop()
 		if err != nil {
 			return err
 		}
@@ -202,6 +211,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 			return err
 		}
 		fwd, err := client.AttachForward(ctx, in)
+		hint.Stop()
 		if err != nil {
 			_ = ln.Close()
 			return err
@@ -219,6 +229,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 			in.Cols, in.Rows, _ = term.GetSize(a.sizeFD(fd))
 		}
 		sh, err := client.AttachShell(ctx, in)
+		hint.Stop()
 		if err != nil {
 			return err
 		}
