@@ -127,21 +127,30 @@ jobs:
             --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required \
             --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME}]" \
             --query 'Instances[0].InstanceId' --output text)"
-          # Nodes are listed before they accept sessions.
-          for _ in {1..120}; do
+          echo "NODE_ID=$node" >> "$GITHUB_ENV"
+          # Nodes are listed before they accept sessions, and the agent may
+          # restart while the instance boots. Require a minute without drops.
+          connected=0
+          for _ in {1..150}; do
             reported="$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$node" \
               --query 'InstanceInformationList[0].AgentVersion' --output text)"
-            if [[ "$reported" == "$version" ]]; then
-              status="$(aws ssm get-connection-status --target "$node" --query Status --output text)"
-              if [[ "$status" == connected ]]; then
+            status="$(aws ssm get-connection-status --target "$node" --query Status --output text)"
+            if [[ "$reported" == "$version" && "$status" == connected ]]; then
+              connected=$((connected + 1))
+              if ((connected == 12)); then
                 echo "Agent $version, commit $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
                 echo "$TARGET=$node" >> "$GITHUB_ENV"
                 exit 0
               fi
+            else
+              if ((connected > 0)); then
+                echo "connection dropped after $connected checks: agent $reported, $status"
+              fi
+              connected=0
             fi
             sleep 5
           done
-          echo "::error::the node did not connect with agent $version"
+          echo "::error::the node did not stay connected with agent $version"
           exit 1
         env:
           TARGET: ${{ matrix.node == 'windows' && 'SSM_TEST_WINDOWS_TARGET' || 'SSM_TEST_TARGET' }}
@@ -178,6 +187,24 @@ jobs:
           echo "SSM_TEST_KMS_COMMAND_DOCUMENT=$name-command" >> "$GITHUB_ENV"
       - name: Run tests
         run: '"$RUNNER_TEMP/live.test" -test.v -test.timeout 10m'
+      # The instance is terminated afterwards. This needs a working session.
+      - name: Show agent log
+        if: failure() && env.NODE_ID != ''
+        env:
+          NODE: ${{ matrix.node }}
+        run: |
+          if [[ "$NODE" == windows ]]; then
+            command='Get-Content "$env:ProgramData\Amazon\SSM\Logs\amazon-ssm-agent.log" -Tail 200
+          Get-Content "$env:ProgramData\Amazon\EC2Launch\log\agent.log" -Tail 100'
+          else
+            command='sudo tail -n 200 /var/log/amazon/ssm/amazon-ssm-agent.log'
+          fi
+          for _ in {1..24}; do
+            status="$(aws ssm get-connection-status --target "$NODE_ID" --query Status --output text)"
+            [[ "$status" == connected ]] && break
+            sleep 5
+          done
+          go run ./cmd/ssm exec "$NODE_ID" "$command"
 
   # Only the tests where the OS of the agent may matter, to limit the sessions.
   macos-agent:
