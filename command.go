@@ -53,7 +53,10 @@ func (e *ExitError) Error() string { return "ssmsession: exit status " + strconv
 type Cmd struct {
 	// Target is the managed node, see [ShellInput].
 	Target string
-	// Command is interpreted by the remote shell.
+	// Command is the command line to run. On Linux and macOS the agent splits
+	// it with shell-like quoting and executes it directly without a shell; wrap
+	// it in sh -c for shell features such as pipes or redirects. On Windows it
+	// is passed to PowerShell.
 	Command string
 	// Stdout and Stderr receive the output. They are never written to
 	// concurrently. Output is discarded if they are nil.

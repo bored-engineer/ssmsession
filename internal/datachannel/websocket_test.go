@@ -64,3 +64,21 @@ func TestIsLoopbackCaseInsensitive(t *testing.T) {
 		}
 	}
 }
+
+func TestDialWebsocketRejectsInvalidStreamURLs(t *testing.T) {
+	urls := []string{
+		"wss://user:pass@ssmmessages.us-east-1.amazonaws.com/v1/data-channel/id",
+		"ws://user@localhost:8080/v1/data-channel/id",
+		"wss:///v1/data-channel/id",
+		"ws:///v1/data-channel/id",
+		"http://localhost:8080/v1/data-channel/id",
+		"ws://example.com/v1/data-channel/id",
+	}
+	for _, raw := range urls {
+		_, err := DialWebsocket(t.Context(), WebsocketConfig{URL: raw})
+		var permanent permanentError
+		if !errors.As(err, &permanent) {
+			t.Errorf("DialWebsocket(%q) = %v, want permanent error", raw, err)
+		}
+	}
+}

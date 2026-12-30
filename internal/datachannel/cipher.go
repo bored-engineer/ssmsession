@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"sync"
 )
 
 // dataKeySize is the size of the KMS data key. The agent encrypts with the
@@ -14,6 +15,9 @@ const dataKeySize = 64
 
 type sessionCipher struct {
 	enc, dec cipher.AEAD
+
+	mu    sync.Mutex
+	nonce [12]byte
 }
 
 func newSessionCipher(key []byte) (*sessionCipher, error) {
@@ -28,7 +32,9 @@ func newSessionCipher(key []byte) (*sessionCipher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sessionCipher{enc: enc, dec: dec}, nil
+	c := &sessionCipher{enc: enc, dec: dec}
+	_, _ = rand.Read(c.nonce[:]) // never fails
+	return c, nil
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -39,10 +45,20 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// seal returns the nonce followed by the ciphertext.
+// seal returns the nonce followed by the ciphertext. Nonces are generated from
+// a randomly initialized 96-bit counter, avoiding the random-nonce birthday
+// bound on long sessions (NIST SP 800-38D).
 func (c *sessionCipher) seal(plaintext []byte) []byte {
-	nonce := make([]byte, c.enc.NonceSize(), c.enc.NonceSize()+len(plaintext)+c.enc.Overhead())
-	_, _ = rand.Read(nonce) // never fails
+	nonce := make([]byte, len(c.nonce), len(c.nonce)+len(plaintext)+c.enc.Overhead())
+	c.mu.Lock()
+	copy(nonce, c.nonce[:])
+	for i := range c.nonce {
+		c.nonce[i]++
+		if c.nonce[i] != 0 {
+			break
+		}
+	}
+	c.mu.Unlock()
 	return c.enc.Seal(nonce, nonce, plaintext, nil)
 }
 

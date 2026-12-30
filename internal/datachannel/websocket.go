@@ -53,8 +53,15 @@ func DialWebsocket(ctx context.Context, cfg WebsocketConfig) (Transport, error) 
 	if err != nil {
 		return nil, Permanent(fmt.Errorf("invalid stream URL: %w", err))
 	}
+	if u.User != nil {
+		return nil, Permanent(errors.New("refusing stream URL with userinfo"))
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, Permanent(errors.New("invalid stream URL: missing host"))
+	}
 	// The token grants access to the session, never send it in the clear.
-	if u.Scheme != "wss" && (u.Scheme != "ws" || !isLoopback(u.Hostname())) {
+	if u.Scheme != "wss" && (u.Scheme != "ws" || !isLoopback(host)) {
 		return nil, Permanent(fmt.Errorf("refusing insecure stream URL with scheme %q", u.Scheme))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.URL, nil)
