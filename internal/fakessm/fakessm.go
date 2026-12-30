@@ -305,8 +305,12 @@ func (a *Agent) SetRefuse(refuse bool) {
 
 func (a *Agent) serve(conn *websocket.Conn) {
 	a.mu.Lock()
+	previous := a.conn
 	a.conn = conn
 	a.mu.Unlock()
+	if previous != nil {
+		_ = previous.CloseNow() // output only goes to the latest connection
+	}
 	a.started.Do(func() {
 		a.wg.Go(a.resend)
 		a.wg.Go(a.run)

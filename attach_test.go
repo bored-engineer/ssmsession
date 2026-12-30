@@ -504,6 +504,21 @@ func TestAttachToSessionInUse(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already had another client") {
 		t.Errorf("AttachShell = %v", err)
 	}
+	// The agent forgets what was acknowledged, whoever did that.
+	got := make(chan string, 1)
+	go func() {
+		b := make([]byte, 20)
+		n, _ := io.ReadFull(owner, b)
+		got <- string(b[:n])
+	}()
+	select {
+	case s := <-got:
+		if s != strings.Repeat("y", 20) {
+			t.Errorf("the owner received %q", s)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the owner lost output")
+	}
 	defer srv.Lock()()
 	if len(srv.Terminated) != 0 {
 		t.Errorf("Terminated = %v, want none", srv.Terminated)
