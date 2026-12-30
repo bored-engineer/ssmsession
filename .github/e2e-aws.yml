@@ -1,5 +1,6 @@
 # The AWS resources used by workflows/e2e.yml. Prefer an AWS account without
 # anything else in it: some of the actions can't be limited to the test nodes.
+# The instances use the default VPC of the region.
 #
 #   aws cloudformation deploy --stack-name ssmsession-e2e \
 #     --template-file .github/e2e-aws.yml --capabilities CAPABILITY_NAMED_IAM
@@ -36,7 +37,7 @@ Resources:
       Url: https://token.actions.githubusercontent.com
       ClientIdList: [sts.amazonaws.com]
 
-  # Assumed by the SSM agent on the runners. AmazonSSMManagedInstanceCore is not
+  # Assumed by the SSM agent on the instances and the hybrid macOS node. AmazonSSMManagedInstanceCore is not
   # used because it allows reading all parameters in the Parameter Store.
   NodeRole:
     Type: AWS::IAM::Role
@@ -45,6 +46,9 @@ Resources:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
           - Effect: Allow
             Principal: {Service: ssm.amazonaws.com}
             Action: sts:AssumeRole
@@ -71,6 +75,12 @@ Resources:
                   StringEquals: {aws:ResourceTag/Name: ssmsession-e2e}
                   StringLike: {kms:EncryptionContext:aws:ssm:SessionId: ssmsession-e2e-*}
 
+  NodeProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: ssmsession-e2e-node
+      Roles: [!Ref NodeRole]
+
   # Assumed by the workflow.
   WorkflowRole:
     Type: AWS::IAM::Role
@@ -95,6 +105,54 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              - Sid: RunTaggedInstances
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/Name: ssmsession-e2e
+                    ec2:InstanceType: [t4g.nano, t3.small]
+                  ArnEquals: {ec2:InstanceProfile: !GetAtt NodeProfile.Arn}
+              - Sid: RunAmazonImages
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}::image/*'
+                Condition:
+                  StringEquals: {ec2:Owner: amazon}
+              - Sid: RunInDefaultNetwork
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*'
+              - Sid: TagNewInstances
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals: {ec2:CreateAction: RunInstances}
+              - Sid: TerminateTaggedInstances
+                Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals: {aws:ResourceTag/Name: ssmsession-e2e}
+              - Sid: FindImages
+                Effect: Allow
+                Action: ssm:GetParameters
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/ami-amazon-linux-latest/*'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/ami-windows-latest/*'
+              - Sid: UseNodeRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt NodeRole.Arn
+                Condition:
+                  StringEquals: {iam:PassedToService: ec2.amazonaws.com}
+              # The rest of this policy is for the hybrid macOS node.
               - Sid: CreateTaggedActivations
                 Effect: Allow
                 Action: ssm:CreateActivation
@@ -107,15 +165,25 @@ Resources:
                 Resource: !GetAtt NodeRole.Arn
                 Condition:
                   StringEquals: {aws:RequestTag/Name: ssmsession-e2e}
-              - Sid: UseNodeRole
+              - Sid: PassNodeRoleToActivations
                 Effect: Allow
                 Action: iam:PassRole
                 Resource: !GetAtt NodeRole.Arn
                 Condition:
                   StringEquals: {iam:PassedToService: ssm.amazonaws.com}
+              - Sid: UseTaggedHybridNodes
+                Effect: Allow
+                Action:
+                  - ssm:DeregisterManagedInstance
+                  - ssm:GetConnectionStatus
+                  - ssm:StartSession
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:managed-instance/*'
+                Condition:
+                  StringEquals: {ssm:resourceTag/Name: ssmsession-e2e}
               - Sid: NotRestrictable # these support neither resources nor tags
                 Effect: Allow
                 Action:
+                  - ec2:DescribeInstances
                   - ssm:DeleteActivation
                   - ssm:DescribeActivations
                   - ssm:DescribeInstanceInformation
@@ -123,10 +191,9 @@ Resources:
               - Sid: UseTaggedNodes
                 Effect: Allow
                 Action:
-                  - ssm:DeregisterManagedInstance
                   - ssm:GetConnectionStatus
                   - ssm:StartSession
-                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:managed-instance/*'
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
                 Condition:
                   StringEquals: {ssm:resourceTag/Name: ssmsession-e2e}
         # Every job creates a key and documents that use it. This is cheaper than

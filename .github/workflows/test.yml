@@ -53,7 +53,7 @@ jobs:
         run: |
           go mod tidy -diff
           cd examples && go mod tidy -diff
-      # Includes compiling the tests. e2e.yml runs on these platforms.
+      # Includes compiling the tests.
       - name: Cross-compile
         run: |
           GOOS=windows go vet ./...

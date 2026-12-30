@@ -1,6 +1,11 @@
-# Registers the runners as nodes of Systems Manager and runs the live tests
-# against them. The weekly run uses the latest agent, to notice if a new version
-# breaks something. ../e2e-aws.yml has the AWS side.
+# Starts a Linux EC2 instance and runs the live tests against it. Sessions on
+# EC2 have no charge of their own, unlike those on hybrid nodes. The weekly run
+# uses the latest agent, to notice if a new version breaks something.
+# ../e2e-aws.yml has the AWS side.
+#
+# Agents on other systems are only tested on request. Windows uses an EC2
+# instance too. macOS would need a dedicated host there, so it registers a runner
+# as a hybrid node, where every session is billed.
 #
 # It needs these variables of the repository, and is skipped without them:
 #
@@ -24,10 +29,18 @@ on:
       agent-version:
         description: Version of the SSM agent, such as 3.3.6133.0
         default: latest
+      windows-agent:
+        description: Also test against an agent on Windows
+        type: boolean
+        default: false
+      macos-agent:
+        description: Also test against an agent on macOS, which bills each session
+        type: boolean
+        default: false
 
 permissions: {}
 
-# The cleanup removes all nodes, so runs must not overlap.
+# The cleanup removes all instances and nodes, so runs must not overlap.
 concurrency:
   group: e2e
   cancel-in-progress: false
@@ -37,7 +50,7 @@ defaults:
     shell: bash
 
 env:
-  # Name of the node role, without -node, value of the Name tag, description of
+  # Name of the node profile, without -node, value of the Name tag, description of
   # the keys and prefix of the documents.
   NAME: ssmsession-e2e
 
@@ -47,16 +60,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: SSM_TEST_TARGET
-          - os: windows-latest
-            target: SSM_TEST_WINDOWS_TARGET
-          # This works, although AWS only documents it for Macs in EC2.
-          - os: macos-latest
-            target: SSM_TEST_TARGET
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+        node: ${{ fromJSON(inputs.windows-agent && '["linux", "windows"]' || '["linux"]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
       id-token: write
@@ -72,40 +78,7 @@ jobs:
           cache: false # the tested code must not write to the cache of main
       - name: Build tests
         working-directory: examples
-        run: go test -c -race -o "$RUNNER_TEMP/live.test.exe" ./live
-
-      - name: Install agent (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          curl -fsS --retry 3 -o "$RUNNER_TEMP/agent.deb" "$PACKAGES/debian_amd64/amazon-ssm-agent.deb"
-          sudo dpkg -i "$RUNNER_TEMP/agent.deb"
-          sudo systemctl stop amazon-ssm-agent
-          sudo systemctl start ssh
-          # The agent would create this user in the first session, which takes a
-          # minute because the image has large tools in /etc/skel.
-          sudo useradd --create-home --skel "$(mktemp -d)" --shell /bin/bash ssm-user
-        env: &packages
-          PACKAGES: https://amazon-ssm-${{ vars.E2E_AWS_REGION }}.s3.${{ vars.E2E_AWS_REGION }}.amazonaws.com/${{ inputs.agent-version || 'latest' }}
-      - name: Install agent (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          curl -fsS --retry 3 -o "$RUNNER_TEMP/agent.pkg" "$PACKAGES/darwin_arm64/amazon-ssm-agent.pkg"
-          sudo installer -pkg "$RUNNER_TEMP/agent.pkg" -target /
-          sudo launchctl bootout system/com.amazon.aws.ssm || true
-          sudo launchctl enable system/com.openssh.sshd
-          sudo launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist || true
-        env: *packages
-      - name: Install agent (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $setup = "$env:RUNNER_TEMP\AmazonSSMAgentSetup.exe"
-          Invoke-WebRequest "$env:PACKAGES/windows_amd64/AmazonSSMAgentSetup.exe" -OutFile $setup -MaximumRetryCount 3
-          Start-Process $setup -ArgumentList '/install', '/quiet', '/norestart' -Wait
-          Stop-Service AmazonSSMAgent
-          # The port forwarding test connects to it.
-          Enable-PSRemoting -Force -SkipNetworkProfileCheck
-        env: *packages
+        run: go test -c -race -o "$RUNNER_TEMP/live.test" ./live
 
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
@@ -113,38 +86,54 @@ jobs:
           role-session-name: ssmsession-e2e-${{ github.run_id }}
           aws-region: ${{ vars.E2E_AWS_REGION }}
           mask-aws-account-id: true
-      - name: Register node
+      # The instance terminates itself after an hour, in case the cleanup fails.
+      # The agent of the image is only replaced if it has another version, so
+      # that it does not restart once the expected version is reported.
+      - name: Start node
         run: |
-          expires="$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)"
-          activation="$(aws ssm create-activation --iam-role "$NAME-node" --default-instance-name "$NAME" \
-            --registration-limit 1 --expiration-date "$expires" --tags "Key=Name,Value=$NAME" \
-            --query '[ActivationId,ActivationCode]' --output text | tr -d '\r')"
-          read -r id code <<< "$activation"
-          echo "::add-mask::$code"
-          register=(-register -y -id "$id" -code "$code" -region "$AWS_REGION")
-          case "$RUNNER_OS" in
-          Linux)
-            sudo amazon-ssm-agent "${register[@]}"
-            sudo systemctl start amazon-ssm-agent
-            ;;
-          macOS)
-            sudo /opt/aws/ssm/bin/amazon-ssm-agent "${register[@]}"
-            sudo launchctl bootstrap system /Library/LaunchDaemons/com.amazon.aws.ssm.plist
-            ;;
-          Windows)
-            "$PROGRAMFILES/Amazon/SSM/amazon-ssm-agent.exe" "${register[@]}"
-            net start AmazonSSMAgent
-            ;;
-          esac
+          packages="https://amazon-ssm-$AWS_REGION.s3.$AWS_REGION.amazonaws.com"
+          version="$AGENT_VERSION"
+          if [[ "$version" == latest ]]; then
+            version="$(curl -fsS --retry 3 "$packages/latest/VERSION" | tr -d '\r\n')"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+            echo "::error::invalid agent version"
+            exit 1
+          fi
+          if [[ "$TARGET" == SSM_TEST_WINDOWS_TARGET ]]; then
+            data='<powershell>
+          shutdown /s /t 3600
+          $ErrorActionPreference = "Stop"
+          $installed = & "$env:ProgramFiles\Amazon\SSM\amazon-ssm-agent.exe" -version
+          if (-not ($installed -match [regex]::Escape("@VERSION@"))) {
+            $setup = "$env:TEMP\AmazonSSMAgentSetup.exe"
+            Invoke-WebRequest "@PACKAGES@/windows_amd64/AmazonSSMAgentSetup.exe" -OutFile $setup -UseBasicParsing
+            Start-Process $setup -ArgumentList "/install", "/quiet", "/norestart" -Wait
+            Restart-Service AmazonSSMAgent
+          }
+          </powershell>'
+          else
+            data='#!/bin/bash
+          shutdown -h +60
+          if [[ "$(rpm -q --qf "%{VERSION}" amazon-ssm-agent)" != "@VERSION@" ]]; then
+            rpm -U --oldpackage "@PACKAGES@/linux_arm64/amazon-ssm-agent.rpm"
+            systemctl restart amazon-ssm-agent
+          fi'
+          fi
+          data="${data//@VERSION@/$version}"
+          data="${data//@PACKAGES@/$packages/$version}"
+          node="$(aws ec2 run-instances --image-id "resolve:ssm:/aws/service/$IMAGE" \
+            --instance-type "$TYPE" --iam-instance-profile "Name=$NAME-node" --user-data "$data" \
+            --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required \
+            --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME}]" \
+            --query 'Instances[0].InstanceId' --output text)"
           # Nodes are listed before they accept sessions.
-          for _ in {1..30}; do
-            node="$(aws ssm describe-instance-information --filters "Key=ActivationIds,Values=$id" \
-              --query 'InstanceInformationList[0].InstanceId' --output text | tr -d '\r')"
-            if [[ "$node" == mi-* ]]; then
-              status="$(aws ssm get-connection-status --target "$node" --query Status --output text | tr -d '\r')"
+          for _ in {1..120}; do
+            reported="$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$node" \
+              --query 'InstanceInformationList[0].AgentVersion' --output text)"
+            if [[ "$reported" == "$version" ]]; then
+              status="$(aws ssm get-connection-status --target "$node" --query Status --output text)"
               if [[ "$status" == connected ]]; then
-                version="$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$node" \
-                  --query 'InstanceInformationList[0].AgentVersion' --output text | tr -d '\r')"
                 echo "Agent $version, commit $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
                 echo "$TARGET=$node" >> "$GITHUB_ENV"
                 exit 0
@@ -152,16 +141,23 @@ jobs:
             fi
             sleep 5
           done
-          echo "::error::the node did not connect"
+          echo "::error::the node did not connect with agent $version"
           exit 1
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: ${{ matrix.node == 'windows' && 'SSM_TEST_WINDOWS_TARGET' || 'SSM_TEST_TARGET' }}
+          IMAGE: >-
+            ${{ matrix.node == 'windows' && 'ami-windows-latest/Windows_Server-2025-English-Core-Base'
+            || 'ami-amazon-linux-latest/al2023-ami-kernel-default-arm64' }}
+          TYPE: ${{ matrix.node == 'windows' && 't3.small' || 't4g.nano' }}
+          AGENT_VERSION: ${{ inputs.agent-version || 'latest' }}
       # Not shared by the jobs, so that a single one can be run again.
       - name: Create key and documents
+        env:
+          NODE: ${{ matrix.node }}
         run: |
           key="$(aws kms create-key --description "$NAME" --tags "TagKey=Name,TagValue=$NAME" \
-            --query KeyMetadata.KeyId --output text | tr -d '\r')"
-          name="$NAME-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$RUNNER_OS"
+            --query KeyMetadata.KeyId --output text)"
+          name="$NAME-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$NODE"
           aws ssm create-document --name "$name-shell" --document-type Session --query DocumentDescription.Status --content '{
             "schemaVersion": "1.0",
             "sessionType": "Standard_Stream",
@@ -181,19 +177,82 @@ jobs:
           echo "SSM_TEST_KMS_SHELL_DOCUMENT=$name-shell" >> "$GITHUB_ENV"
           echo "SSM_TEST_KMS_COMMAND_DOCUMENT=$name-command" >> "$GITHUB_ENV"
       - name: Run tests
-        run: '"$RUNNER_TEMP/live.test.exe" -test.v -test.timeout 10m'
+        run: '"$RUNNER_TEMP/live.test" -test.v -test.timeout 10m'
+
+  # Only the tests where the OS of the agent may matter, to limit the sessions.
+  macos-agent:
+    if: inputs.macos-agent && vars.E2E_ROLE_ARN != '' && github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false # the tested code must not write to the cache of main
+      - name: Build tests
+        working-directory: examples
+        run: go test -c -race -o "$RUNNER_TEMP/live.test" ./live
+      - name: Install agent
+        run: |
+          curl -fsS --retry 3 -o "$RUNNER_TEMP/agent.pkg" "$PACKAGES/darwin_arm64/amazon-ssm-agent.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/agent.pkg" -target /
+          sudo launchctl bootout system/com.amazon.aws.ssm || true
+          sudo launchctl enable system/com.openssh.sshd
+          sudo launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist || true
+        env:
+          PACKAGES: https://amazon-ssm-${{ vars.E2E_AWS_REGION }}.s3.${{ vars.E2E_AWS_REGION }}.amazonaws.com/${{ inputs.agent-version || 'latest' }}
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.E2E_ROLE_ARN }}
+          role-session-name: ssmsession-e2e-${{ github.run_id }}
+          aws-region: ${{ vars.E2E_AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Register node
+        run: |
+          expires="$(date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)"
+          activation="$(aws ssm create-activation --iam-role "$NAME-node" --default-instance-name "$NAME" \
+            --registration-limit 1 --expiration-date "$expires" --tags "Key=Name,Value=$NAME" \
+            --query '[ActivationId,ActivationCode]' --output text)"
+          read -r id code <<< "$activation"
+          echo "::add-mask::$code"
+          sudo /opt/aws/ssm/bin/amazon-ssm-agent -register -y -id "$id" -code "$code" -region "$AWS_REGION"
+          sudo launchctl bootstrap system /Library/LaunchDaemons/com.amazon.aws.ssm.plist
+          # Nodes are listed before they accept sessions.
+          for _ in {1..30}; do
+            node="$(aws ssm describe-instance-information --filters "Key=ActivationIds,Values=$id" \
+              --query 'InstanceInformationList[0].InstanceId' --output text)"
+            if [[ "$node" == mi-* ]]; then
+              status="$(aws ssm get-connection-status --target "$node" --query Status --output text)"
+              if [[ "$status" == connected ]]; then
+                version="$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$node" \
+                  --query 'InstanceInformationList[0].AgentVersion' --output text)"
+                echo "Agent $version on macOS, commit $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "SSM_TEST_TARGET=$node" >> "$GITHUB_ENV"
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          echo "::error::the node did not connect"
+          exit 1
+      - name: Run tests
+        run: '"$RUNNER_TEMP/live.test" -test.v -test.timeout 10m -test.run "^(TestCommand|TestShell|TestInteractiveCommand|TestForward)\$"'
       - name: Show agent log
-        if: failure() && runner.os != 'Windows'
+        if: failure()
         run: sudo tail -n 200 /var/log/amazon/ssm/amazon-ssm-agent.log
-      - name: Show agent log (Windows)
-        if: failure() && runner.os == 'Windows'
-        shell: pwsh
-        run: Get-Content "$env:ProgramData\Amazon\SSM\Logs\amazon-ssm-agent.log" -Tail 200
 
   # In a job of its own so that it also runs if a test job is cancelled or its
   # runner is lost. It includes what earlier runs may have left behind.
   cleanup:
-    needs: test
+    needs: [test, macos-agent]
     if: always() && needs.test.result != 'skipped'
     runs-on: ubuntu-slim
     timeout-minutes: 10
@@ -206,7 +265,16 @@ jobs:
           role-session-name: ssmsession-e2e-${{ github.run_id }}
           aws-region: ${{ vars.E2E_AWS_REGION }}
           mask-aws-account-id: true
+      - name: Terminate instances
+        run: |
+          instances="$(aws ec2 describe-instances --filters "Name=tag:Name,Values=$NAME" \
+            "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+            --query 'Reservations[].Instances[].[InstanceId]' --output text)"
+          for id in $instances; do
+            aws ec2 terminate-instances --instance-ids "$id" --query 'TerminatingInstances[].CurrentState.Name'
+          done
       - name: Remove activations and nodes
+        if: always()
         run: |
           activations="$(aws ssm describe-activations --filters "FilterKey=DefaultInstanceName,FilterValues=$NAME" \
             --query 'ActivationList[].[ActivationId]' --output text)"
@@ -214,7 +282,7 @@ jobs:
             aws ssm delete-activation --activation-id "$id"
           done
           nodes="$(aws ssm describe-instance-information --filters "Key=tag:Name,Values=$NAME" \
-            --query 'InstanceInformationList[].[InstanceId]' --output text)"
+            --query 'InstanceInformationList[?starts_with(InstanceId, `mi-`)].[InstanceId]' --output text)"
           for id in $nodes; do
             aws ssm deregister-managed-instance --instance-id "$id"
           done
