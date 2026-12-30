@@ -39,3 +39,28 @@ func TestDialWebsocketRejectsRedirects(t *testing.T) {
 		t.Error("changed caller's redirect policy")
 	}
 }
+
+func TestDialWebsocketRequestTimeoutIsRetryable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestTimeout)
+	}))
+	defer server.Close()
+	_, err := DialWebsocket(t.Context(), WebsocketConfig{
+		URL: "ws" + strings.TrimPrefix(server.URL, "http"),
+	})
+	if err == nil {
+		t.Fatal("expected upgrade failure")
+	}
+	var permanent permanentError
+	if errors.As(err, &permanent) {
+		t.Errorf("408 Request Timeout was treated as permanent: %v", err)
+	}
+}
+
+func TestIsLoopbackCaseInsensitive(t *testing.T) {
+	for _, host := range []string{"localhost", "LOCALHOST", "127.0.0.1", "::1"} {
+		if !isLoopback(host) {
+			t.Errorf("isLoopback(%q) = false", host)
+		}
+	}
+}

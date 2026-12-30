@@ -141,3 +141,67 @@ func TestCloseInput(t *testing.T) {
 		t.Errorf("Flush = %v", err)
 	}
 }
+
+// TestReconnectIdleShortTimeout reconnects an idle channel whose reconnect
+// timeout is shorter than healthyAfter.
+func TestReconnectIdleShortTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		greeting := marshal(t, message.Message{Type: message.OutputStreamData, PayloadType: message.Output})
+		var transports []*greetingTransport
+		ch, err := datachannel.Open(t.Context(), datachannel.Config{
+			ReconnectTimeout: 500 * time.Millisecond,
+			PingInterval:     -1,
+			Connect: func(_ context.Context, resume bool) (datachannel.Transport, error) {
+				tr := &greetingTransport{&silentTransport{closed: make(chan struct{})}, nil}
+				if !resume {
+					tr.greeting = greeting
+				}
+				transports = append(transports, tr)
+				return tr, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ch.Close()
+		// First drop resets downSince via greeting activity.
+		_ = transports[0].Close()
+		time.Sleep(time.Second) // second connection stays up idle longer than ReconnectTimeout
+		synctest.Wait()
+		if len(transports) != 2 {
+			t.Fatalf("got %d connections, want 2", len(transports))
+		}
+		_ = transports[1].Close()
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+		if ch.Err() != nil || len(transports) != 3 {
+			t.Errorf("Err = %v after %d connections, want 3 connections", ch.Err(), len(transports))
+		}
+	})
+}
+
+func TestNegativeTimeoutsUseDefaults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		greeting := marshal(t, message.Message{Type: message.OutputStreamData, PayloadType: message.Output})
+		ch, err := datachannel.Open(t.Context(), datachannel.Config{
+			ReconnectTimeout: -1,
+			ResendTimeout:    -1,
+			PingInterval:     -1,
+			Connect: func(context.Context, bool) (datachannel.Transport, error) {
+				return &greetingTransport{&silentTransport{closed: make(chan struct{})}, greeting}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open = %v", err)
+		}
+		defer ch.Close()
+		if _, err := ch.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if ch.Err() != nil {
+			t.Errorf("Err = %v, want channel alive", ch.Err())
+		}
+	})
+}

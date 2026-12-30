@@ -1356,3 +1356,39 @@ func TestVerifyExpiredToken(t *testing.T) {
 		t.Fatal("verification ignored expired token")
 	}
 }
+
+func TestDialSSHOmittedProperties(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(nil)(s)
+		s.ToClient = func(b []byte) [][]byte {
+			var m message.Message
+			if m.UnmarshalBinary(b) == nil && m.PayloadType == message.HandshakeRequest {
+				m.Payload = bytes.ReplaceAll(m.Payload, []byte(`,"Properties":null`), nil)
+				b, _ = m.MarshalBinary()
+			}
+			return [][]byte{b}
+		}
+	})
+	conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target, DocumentName: "CustomSSH"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	checkEcho(t, conn, 64)
+}
+
+func TestNegativeReconnectTimeoutUsesDefault(t *testing.T) {
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.Handler = fakessm.Echo
+	client := ssmsession.New(aws.Config{}, func(o *ssmsession.Options) {
+		o.SSM = srv
+		o.ReconnectTimeout = -1
+	})
+	sh, err := client.Shell(t.Context(), &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatalf("Shell with negative ReconnectTimeout = %v", err)
+	}
+	defer sh.Close()
+	checkEcho(t, sh, 64)
+}

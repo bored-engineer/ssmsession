@@ -11,6 +11,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/bored-engineer/ssmsession/internal/datachannel"
 	"github.com/bored-engineer/ssmsession/internal/message"
 )
 
@@ -85,6 +86,10 @@ func (c *Client) Shell(ctx context.Context, in *ShellInput) (*Shell, error) {
 // Read reads terminal output. It returns [io.EOF] once the session has ended.
 // It must not be called concurrently.
 func (s *Shell) Read(p []byte) (int, error) {
+	if s.closing.Load() {
+		s.r.buf = nil
+		return 0, datachannel.ErrClosed
+	}
 	n, err := s.r.Read(p)
 	return n, s.closeError(err)
 }

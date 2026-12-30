@@ -62,7 +62,7 @@ func run(args []string) error {
 		return cmd.Run(ctx)
 	case args[0] == "forward" && len(rest) == 2:
 		return forward(ctx, client, target, rest[0], rest[1])
-	case args[0] == "ssh":
+	case args[0] == "ssh" && len(rest) <= 1:
 		in := &ssmsession.SSHInput{Target: target}
 		if len(rest) > 0 {
 			if in.Port, err = strconv.Atoi(rest[0]); err != nil {

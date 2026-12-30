@@ -76,3 +76,14 @@ func TestPipeInputFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestRunSSHRejectsExtraArgs(t *testing.T) {
+	empty := filepath.Join(t.TempDir(), "empty")
+	t.Setenv("AWS_CONFIG_FILE", empty)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", empty)
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	err := run([]string{"ssh", "i-0123456789abcdef0", "22", "extra"})
+	if err == nil || err.Error() != "invalid arguments" {
+		t.Fatalf("run = %v, want invalid arguments", err)
+	}
+}

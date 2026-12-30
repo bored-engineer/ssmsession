@@ -116,7 +116,9 @@ func New(cfg aws.Config, optFns ...func(*Options)) *Client {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
-	opts.ReconnectTimeout = cmp.Or(opts.ReconnectTimeout, time.Minute)
+	if opts.ReconnectTimeout <= 0 {
+		opts.ReconnectTimeout = time.Minute
+	}
 	if opts.CloseTimeout <= 0 {
 		opts.CloseTimeout = defaultCloseTimeout
 	}
@@ -260,6 +262,13 @@ func (s *session) Close() error {
 			s.closeErr = errors.Join(s.closeErr, s.terminate(ctx))
 		}
 		_ = s.ch.Close()
+		if s.closing.Load() {
+			for {
+				if _, _, err := s.ch.Receive(context.Background()); err != nil {
+					break
+				}
+			}
+		}
 	})
 	return s.closeErr
 }
@@ -357,10 +366,18 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 		UserAgent:  userAgentName + "/" + moduleVersion(),
 		HTTPClient: c.client.opts.HTTPClient,
 	}
-	if c.client.creds != nil {
+	if !isAnonymous(c.client.creds) {
 		cfg.Sign = c.client.sign
 	}
 	return datachannel.DialWebsocket(ctx, cfg)
+}
+
+func isAnonymous(p aws.CredentialsProvider) bool {
+	switch p.(type) {
+	case nil, aws.AnonymousCredentials, *aws.AnonymousCredentials:
+		return true
+	}
+	return false
 }
 
 func (c *connector) resume(ctx context.Context) (*ssm.ResumeSessionOutput, error) {
@@ -395,6 +412,9 @@ func (c *Client) sign(ctx context.Context, req *http.Request) error {
 	creds, err := c.creds.Retrieve(ctx)
 	if err != nil {
 		return err
+	}
+	if !creds.HasKeys() {
+		return nil
 	}
 	return c.signer.SignHTTP(ctx, creds, req, emptyPayloadHash, "ssmmessages", c.region, time.Now())
 }

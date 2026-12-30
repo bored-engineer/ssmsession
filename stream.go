@@ -142,6 +142,12 @@ func (c *Conn) Read(p []byte) (int, error) {
 
 // Write implements [net.Conn].
 func (c *Conn) Write(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if c.session.Err() != nil {
+		return 0, c.closedError()
+	}
 	n, err := c.writer.Write(p)
 	switch {
 	case err != nil && c.closed.Load():
@@ -198,7 +204,25 @@ func (c *Conn) SetDeadline(t time.Time) error {
 }
 
 // SetReadDeadline implements [net.Conn].
-func (c *Conn) SetReadDeadline(t time.Time) error { return c.reader.SetReadDeadline(t) }
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	err := c.reader.SetReadDeadline(t)
+	if err != nil && c.closed.Load() {
+		return net.ErrClosed
+	}
+	return err
+}
 
 // SetWriteDeadline implements [net.Conn].
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.writer.SetWriteDeadline(t) }
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	err := c.writer.SetWriteDeadline(t)
+	if err != nil && c.closed.Load() {
+		return net.ErrClosed
+	}
+	return err
+}

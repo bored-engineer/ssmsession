@@ -85,3 +85,20 @@ func TestUserAgent(t *testing.T) {
 		})
 	}
 }
+
+func TestAnonymousCredentialsNotSigned(t *testing.T) {
+	var got *http.Request
+	hc := &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+		got = r
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+	})}
+	c := New(aws.Config{Region: "us-west-2", Credentials: aws.AnonymousCredentials{}}, func(o *Options) { o.HTTPClient = hc })
+	conn := &connector{client: c, id: "id", clientID: "client", url: "wss://example.com/"}
+	_, _ = conn.connect(t.Context(), false)
+	if got == nil {
+		t.Fatal("no request was made")
+	}
+	if auth := got.Header.Get("Authorization"); auth != "" {
+		t.Errorf("anonymous request was signed: %q", auth)
+	}
+}

@@ -584,3 +584,29 @@ func TestDialSSHEndsWhileWriting(t *testing.T) {
 		t.Errorf("Close = %v, want io.ErrUnexpectedEOF", err)
 	}
 }
+
+func TestForwardBasicRemoteHostKeepsDocument(t *testing.T) {
+	addr := echoServer(t)
+	srv, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(fakessm.PortProperties)(s)
+		s.AgentVersion = "3.0.196.0"
+		s.Handler = fakessm.Basic(addr, false)
+	})
+	f, err := client.Forward(ctx, &ssmsession.ForwardInput{Target: target, Host: "db.internal", Port: 5432})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	conn, err := f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	checkEcho(t, conn, 100)
+	defer srv.Lock()()
+	for _, in := range srv.Started {
+		if *in.DocumentName != "AWS-StartPortForwardingSessionToRemoteHost" {
+			t.Errorf("started %q, want AWS-StartPortForwardingSessionToRemoteHost", *in.DocumentName)
+		}
+	}
+}

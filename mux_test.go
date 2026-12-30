@@ -2,6 +2,7 @@ package ssmsession
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -227,5 +228,40 @@ func TestMuxOpenTimeout(t *testing.T) {
 				t.Errorf("%d streams are still unclaimed", n)
 			}
 		})
+	}
+}
+
+// TestMuxInvalidVersionFINNotEOF sends a corrupt frame with an invalid version
+// whose command and stream ID resemble a FIN for an open stream.
+func TestMuxInvalidVersionFINNotEOF(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.SessionType, srv.Properties = message.Port, fakessm.PortProperties
+	srv.Handler = fakessm.Mux(l.Addr().String())
+	client := New(aws.Config{}, func(o *Options) { o.SSM, o.KMS = srv, srv })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	f, err := client.Forward(ctx, &ForwardInput{Target: "i-1", Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	conn, err := f.Dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	mc := conn.(*muxConn)
+	bad := make([]byte, muxHeaderSize)
+	bad[0], bad[1] = 0, muxFIN // invalid version with FIN command
+	binary.LittleEndian.PutUint32(bad[4:], mc.Stream.ID())
+	srv.Agent().Send(message.Output, bad)
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("Read = %v, want io.ErrUnexpectedEOF", err)
 	}
 }

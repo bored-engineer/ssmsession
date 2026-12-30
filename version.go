@@ -28,7 +28,7 @@ func newerThan(version string, v []int) bool {
 	parsed := make([]int, len(parts))
 	for i, part := range parts {
 		n, err := strconv.Atoi(part)
-		if err != nil {
+		if err != nil || n < 0 {
 			return false
 		}
 		parsed[i] = n

@@ -293,3 +293,66 @@ func TestForwardAfterSessionEnd(t *testing.T) {
 		t.Errorf("Close = %v without accepted writes", err)
 	}
 }
+
+// TestShellCloseDiscardsBufferedOutput ensures unread output in both the reader
+// buffer and channel queue is not returned after a local Close.
+func TestShellCloseDiscardsBufferedOutput(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		s.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+			a.Send(message.Output, []byte("hello world"))
+			a.Send(message.Output, []byte("second frame"))
+			<-ctx.Done()
+			return ""
+		}
+	})
+	sh, err := client.Shell(ctx, &ssmsession.ShellInput{Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(sh, buf); err != nil || string(buf) != "hello" {
+		t.Fatalf("first Read = %q, %v", buf, err)
+	}
+	if err := sh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := sh.Read(buf); n != 0 || !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Read after Close = %d, %v, want 0, net.ErrClosed", n, err)
+	}
+}
+
+// TestConnWriteAfterDoneAndDeadlinesAfterClose checks deterministic errors for
+// small writes after remote session end and deadline calls after Close.
+func TestConnWriteAfterDoneAndDeadlinesAfterClose(t *testing.T) {
+	_, client, ctx := newClient(t, func(s *fakessm.Server) {
+		port(nil)(s)
+		s.Handler = func(_ context.Context, a *fakessm.Agent) string { return "" }
+	})
+	for range 20 {
+		conn, err := client.DialSSH(ctx, &ssmsession.SSHInput{Target: target})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-conn.Done()
+		if n, err := conn.Write([]byte("x")); n != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Write after Done = %d, %v, want 0, io.ErrUnexpectedEOF", n, err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("SetReadDeadline after Close = %v, want net.ErrClosed", err)
+		}
+		if err := conn.SetWriteDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("SetWriteDeadline after Close = %v, want net.ErrClosed", err)
+		}
+	}
+	_, f, l, fctx := forwardTo(t)
+	conn, _ := dialPair(t, fctx, f, l)
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetWriteDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("mux SetWriteDeadline after Close = %v, want net.ErrClosed", err)
+	}
+}

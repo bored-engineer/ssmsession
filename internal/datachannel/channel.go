@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net"
 	"slices"
@@ -191,8 +192,12 @@ func Open(ctx context.Context, cfg Config) (*Channel, error) {
 	}
 	setDefault(&cfg.SendInterval, time.Millisecond)
 	setDefault(&cfg.PingInterval, time.Minute)
-	setDefault(&cfg.ReconnectTimeout, time.Minute)
-	setDefault(&cfg.ResendTimeout, 5*time.Minute)
+	if cfg.ReconnectTimeout <= 0 {
+		cfg.ReconnectTimeout = time.Minute
+	}
+	if cfg.ResendTimeout <= 0 {
+		cfg.ResendTimeout = 5 * time.Minute
+	}
 
 	c := &Channel{
 		cfg:     cfg,
@@ -352,6 +357,11 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 		c.mu.Unlock()
 		c.unlockSend()
 		return ErrClosed
+	}
+	if err := c.Err(); err != nil {
+		c.mu.Unlock()
+		c.unlockSend()
+		return err
 	}
 	if c.cipher != nil && typ == message.Output {
 		data = c.cipher.seal(data)
@@ -529,7 +539,7 @@ func (c *Channel) run() {
 			err = c.serve(t, resume)
 			resume = true
 			_ = t.Close()
-			if c.activity.Load() != activity || time.Since(connected) > healthyAfter {
+			if c.activity.Load() != activity || time.Since(connected) > min(healthyAfter, c.cfg.ReconnectTimeout) {
 				attempt, downSince = 1, time.Now()
 			}
 		}
@@ -827,7 +837,7 @@ func (c *Channel) handleAck(ack message.AcknowledgeContent) {
 		if p.attempts == 0 {
 			c.rto.sample(time.Since(p.last))
 		}
-		c.unacked = append(c.unacked[:i], c.unacked[i+1:]...)
+		c.unacked = slices.Delete(c.unacked, i, i+1)
 		close(c.acked)
 		c.acked = make(chan struct{})
 		return
@@ -835,7 +845,14 @@ func (c *Channel) handleAck(ack message.AcknowledgeContent) {
 }
 
 func (c *Channel) handleOutput(m *message.Message) error {
-	c.seen = max(c.seen, m.SequenceNumber+1)
+	if m.SequenceNumber < 0 {
+		return nil
+	}
+	if m.SequenceNumber < math.MaxInt64 {
+		c.seen = max(c.seen, m.SequenceNumber+1)
+	} else {
+		c.seen = math.MaxInt64
+	}
 	switch ahead := m.SequenceNumber - c.expected; {
 	case ahead < 0:
 		// A duplicate, the earlier acknowledgement may have been lost.
@@ -1058,6 +1075,7 @@ func (c *Channel) setupEncryption(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generating data key: %w", err)
 	}
+	defer clear(plaintext)
 	cipher, err := newSessionCipher(plaintext)
 	if err != nil {
 		return nil, err

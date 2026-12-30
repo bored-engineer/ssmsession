@@ -122,7 +122,7 @@ func (c *Client) Forward(ctx context.Context, in *ForwardInput) (*Forwarder, err
 			return nil, err
 		}
 		f.basic = newBasicForwarder(c, addr, input)
-		if in.DocumentName == "" && len(in.Parameters) == 0 {
+		if in.Host == "" && in.DocumentName == "" && len(in.Parameters) == 0 {
 			f.basic.sshInput = startInput(in.Target, documentSSH, in.Reason, params)
 		}
 	}
@@ -151,7 +151,9 @@ func (c *Client) startPort(ctx context.Context, input *ssm.StartSessionInput, wa
 	var props struct {
 		Type string `json:"type"`
 	}
-	err = json.Unmarshal(s.ch.Handshake().Properties, &props)
+	if raw := s.ch.Handshake().Properties; len(raw) > 0 {
+		err = json.Unmarshal(raw, &props)
+	}
 	switch {
 	case err != nil:
 		err = fmt.Errorf("ssmsession: invalid port session properties: %w", err)
@@ -690,8 +692,13 @@ func (t *muxTransport) Read(p []byte) (int, error) {
 		t.header = append(t.header, b[:take]...)
 		b = b[take:]
 		if len(t.header) == muxHeaderSize {
-			t.payload = int(binary.LittleEndian.Uint16(t.header[2:]))
-			t.receiving(t.header[1], binary.LittleEndian.Uint32(t.header[4:]))
+			ver, cmd := t.header[0], t.header[1]
+			length := int(binary.LittleEndian.Uint16(t.header[2:]))
+			id := binary.LittleEndian.Uint32(t.header[4:])
+			t.payload = length
+			if ver == muxVersion {
+				t.receiving(cmd, length, id)
+			}
 			t.header = t.header[:0]
 		}
 	}
@@ -699,7 +706,7 @@ func (t *muxTransport) Read(p []byte) (int, error) {
 }
 
 // receiving is called before smux sees a frame.
-func (t *muxTransport) receiving(cmd byte, id uint32) {
+func (t *muxTransport) receiving(cmd byte, length int, id uint32) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := t.streams[id]
@@ -713,7 +720,9 @@ func (t *muxTransport) receiving(cmd byte, id uint32) {
 	}
 	switch cmd {
 	case muxPSH:
-		st.received = true
+		if length > 0 {
+			st.received = true
+		}
 	case muxFIN:
 		if st.remoteFIN {
 			return
@@ -1003,7 +1012,16 @@ func (c *muxConn) SetReadDeadline(t time.Time) error {
 	return c.Stream.SetReadDeadline(t)
 }
 
-func (c *muxConn) SetWriteDeadline(t time.Time) error { return c.writer.SetWriteDeadline(t) }
+func (c *muxConn) SetWriteDeadline(t time.Time) error {
+	if c.closed.Load() || c.f.closed.Load() {
+		return net.ErrClosed
+	}
+	err := c.writer.SetWriteDeadline(t)
+	if err != nil && (c.closed.Load() || c.f.closed.Load()) {
+		return net.ErrClosed
+	}
+	return err
+}
 
 func (c *muxConn) SetDeadline(t time.Time) error {
 	if err := c.SetReadDeadline(t); err != nil {

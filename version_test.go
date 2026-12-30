@@ -12,6 +12,7 @@ func TestNewerThan(t *testing.T) {
 		"":           false,
 		"3.1":        false,
 		"4.x.0.0":    false,
+		"4.-1.0.0":   false,
 	} {
 		if got := newerThan(version, versionMux); got != want {
 			t.Errorf("newerThan(%q) = %v", version, got)

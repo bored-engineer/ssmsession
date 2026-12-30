@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/bored-engineer/ssmsession/internal/message"
 	"github.com/coder/websocket"
@@ -83,7 +84,8 @@ func DialWebsocket(ctx context.Context, cfg WebsocketConfig) (Transport, error) 
 		HTTPHeader: req.Header,
 	})
 	if err != nil {
-		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+		if resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 500 &&
+			resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusRequestTimeout {
 			return nil, Permanent(err)
 		}
 		return nil, err
@@ -110,7 +112,7 @@ func DialWebsocket(ctx context.Context, cfg WebsocketConfig) (Transport, error) 
 }
 
 func isLoopback(host string) bool {
-	return host == "localhost" || net.ParseIP(host).IsLoopback()
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 type wsTransport struct{ conn *websocket.Conn }
