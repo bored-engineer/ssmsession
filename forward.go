@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -285,7 +287,11 @@ func (f *Forwarder) Serve(ctx context.Context, l net.Listener) error {
 			}
 			defer remote.Close()
 			if err := proxy(ctx, local, remote, linger); err != nil {
-				f.client.opts.Logger.Warn("forwarding connection", "session_id", f.id, "error", err)
+				level := slog.LevelWarn
+				if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+					level = slog.LevelDebug // local clients do this all the time
+				}
+				f.client.opts.Logger.Log(ctx, level, "forwarding connection", "session_id", f.id, "error", err)
 			}
 		})
 	}

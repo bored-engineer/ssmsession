@@ -18,7 +18,7 @@ func notifySignals(ctx context.Context) (context.Context, context.CancelFunc) {
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	// OpenSSH ends its ProxyCommand with SIGHUP. Without handling it the session
 	// would stay open until it is idle for too long.
-	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	return notifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 }
 
 func watchResize(ctx context.Context, done <-chan struct{}, fd, cols, rows int, resize func(cols, rows int) error) {

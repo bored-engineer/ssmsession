@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"os"
-	"os/signal"
 	"syscall"
 	"time"
 
@@ -13,7 +12,7 @@ import (
 )
 
 func notifySignals(ctx context.Context) (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	return notifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 }
 
 func watchResize(ctx context.Context, done <-chan struct{}, fd, cols, rows int, resize func(cols, rows int) error) {

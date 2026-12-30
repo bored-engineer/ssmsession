@@ -63,18 +63,14 @@ func (r *fakeRemote) Err() error {
 
 func newTestApp(srv *fakessm.Server, stdin io.Reader, stdout, stderr io.Writer) (*app, *commonOpts) {
 	var captured commonOpts
-	a := &app{
-		stdin:  stdin,
-		stdout: stdout,
-		stderr: stderr,
-		newClient: func(ctx context.Context, opts *commonOpts) (*ssmsession.Client, error) {
-			captured = *opts
-			return ssmsession.New(aws.Config{Region: "us-east-1"}, func(o *ssmsession.Options) {
-				o.SSM = srv
-				o.KMS = srv
-				o.SendInterval = 0
-			}), nil
-		},
+	a := &app{stdin: stdin, stdout: stdout, stderr: stderr}
+	a.newClient = func(ctx context.Context, opts *commonOpts) (*ssmsession.Client, error) {
+		captured = *opts
+		return ssmsession.New(aws.Config{Region: "us-east-1"}, append(a.clientOptions(opts), func(o *ssmsession.Options) {
+			o.SSM = srv
+			o.KMS = srv
+			o.SendInterval = 0
+		})...), nil
 	}
 	return a, &captured
 }
@@ -637,5 +633,63 @@ func TestAttachFromFileAndForwardEndToEnd(t *testing.T) {
 	}
 	if len(srv.Terminated) != 0 {
 		t.Fatalf("Terminated = %v, want none with --detach", srv.Terminated)
+	}
+}
+
+func TestShellInterrupted(t *testing.T) {
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.Handler = func(ctx context.Context, _ *fakessm.Agent) string {
+		<-ctx.Done()
+		return ""
+	}
+	stdin, w := io.Pipe()
+	defer w.Close()
+	a, _ := newTestApp(srv, stdin, io.Discard, io.Discard)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	if err := a.run(ctx, []string{"shell", "i-1"}); !errors.Is(err, context.Canceled) {
+		t.Errorf("run = %v, want %v", err, context.Canceled)
+	}
+}
+
+func TestForwardReportsRefusedConnections(t *testing.T) {
+	unused := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		return l.Addr().String()
+	}
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.SessionType, srv.Properties = message.Port, fakessm.PortProperties
+	srv.Handler = fakessm.Mux(unused())
+	var stderr bytes.Buffer // valid once run returned
+	a, _ := newTestApp(srv, nil, io.Discard, &stderr)
+	local := unused()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.run(ctx, []string{"forward", "i-1", local, "80"}) }()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		conn, err := net.Dial("tcp", local)
+		if err == nil {
+			_ = conn.SetDeadline(deadline)
+			_, _ = io.Copy(io.Discard, conn)
+			_ = conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("run = %v", err)
+	}
+	if !strings.Contains(stderr.String(), ssmsession.ErrConnectionRefused.Error()) {
+		t.Errorf("stderr = %q", stderr.String())
 	}
 }

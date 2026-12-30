@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -33,6 +34,15 @@ func main() {
 		fmt.Fprintln(os.Stderr, "ssm:", err)
 		os.Exit(1)
 	}
+}
+
+// notifyContext returns a context that ends with the first of the signals.
+func notifyContext(ctx context.Context, signals ...os.Signal) (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(ctx, signals...)
+	// Closing sessions may take a while, a second Ctrl-C exits immediately.
+	// Other signals may arrive twice at once, for example from timeout(1).
+	context.AfterFunc(ctx, func() { signal.Reset(os.Interrupt) })
+	return ctx, stop
 }
 
 // exitStatus avoids reporting success for codes of Windows commands of which
@@ -124,11 +134,14 @@ func (a *app) clientOptions(opts *commonOpts) []func(*ssmsession.Options) {
 	if opts.closeTimeout > 0 {
 		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.CloseTimeout = opts.closeTimeout })
 	}
+	// Warnings are the only sign of problems that don't end the session, such as
+	// a forwarded connection that the destination refused.
+	level := slog.LevelWarn
 	if opts.verbose {
-		logger := slog.New(slog.NewTextHandler(a.stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
-		clientOpts = append(clientOpts, func(o *ssmsession.Options) { o.Logger = logger })
+		level = slog.LevelDebug
 	}
-	return clientOpts
+	logger := slog.New(slog.NewTextHandler(a.stderr, &slog.HandlerOptions{Level: level}))
+	return append(clientOpts, func(o *ssmsession.Options) { o.Logger = logger })
 }
 
 func (a *app) client(ctx context.Context, opts *commonOpts) (*ssmsession.Client, error) {
@@ -331,6 +344,10 @@ func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, 
 	})
 	if reason := sh.CloseReason(); reason != "" {
 		err = errors.Join(err, errors.New(reason))
+	}
+	if ctx.Err() != nil {
+		// Being interrupted by a signal must not look like success.
+		err = errors.Join(err, context.Cause(ctx))
 	}
 	return err
 }

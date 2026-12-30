@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -56,5 +57,31 @@ func TestBrokenPipe(t *testing.T) {
 		_, _ = os.Stderr.WriteString("the session was not terminated\n")
 		os.Exit(1)
 	}
+	os.Exit(0)
+}
+
+func TestSecondInterrupt(t *testing.T) {
+	const env = "SSM_TEST_SECOND_INTERRUPT"
+	if os.Getenv(env) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSecondInterrupt$")
+		cmd.Env = append(os.Environ(), env+"=1")
+		out, err := cmd.CombinedOutput()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGINT {
+			t.Errorf("err = %v, want it to be interrupted", err)
+		}
+		if string(out) != "first" {
+			t.Errorf("output = %q", out)
+		}
+		return
+	}
+
+	ctx, _ := notifySignals(context.Background())
+	_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+	<-ctx.Done()
+	_, _ = os.Stdout.WriteString("first")
+	time.Sleep(200 * time.Millisecond) // for the default action to be restored
+	_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+	time.Sleep(5 * time.Second)
+	_, _ = os.Stdout.WriteString("second")
 	os.Exit(0)
 }
