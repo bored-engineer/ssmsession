@@ -52,14 +52,14 @@ ssm exec i-0123456789abcdef0 uname -a
 
 # Port forwarding (single or multiple -L specs)
 ssm forward i-0123456789abcdef0 8080 80
-ssm forward -L 8080:80 -L 5432:db.internal:5432 i-0123456789abcdef0
+ssm forward i-0123456789abcdef0 -L 8080:80 -L 5432:db.internal:5432
 
 # OpenSSH ProxyCommand (in ~/.ssh/config):
 #   Host i-* mi-*
 #       ProxyCommand ssm ssh %h %p
 ```
 
-Common flags such as `-profile`, `-region`, `-document`, `-reason`, `-param key=value`, `-fast` and `-v` are accepted before or after the subcommand. Run `ssm help` for details.
+Common flags such as `--profile`, `--region`, `--document`, `--reason`, `--param key=value`, `--fast` and `-v`/`--verbose` are accepted before or after the subcommand. Run `ssm help` for details.
 
 ## Targets
 

@@ -110,13 +110,13 @@ func TestRunArgumentValidation(t *testing.T) {
 		{"exec missing cmd", []string{"exec", "i-123"}, "usage: ssm exec"},
 		{"ssh extra args", []string{"ssh", "i-123", "22", "extra"}, "usage: ssm ssh"},
 		{"ssh bad port", []string{"ssh", "i-123", "99999"}, "invalid port"},
-		{"ssh both port flag and arg", []string{"ssh", "-port", "2222", "i-123", "22"}, "both as flag and argument"},
-		{"ssh bad flag port", []string{"ssh", "-port", "70000", "i-123"}, "invalid port"},
+		{"ssh both port flag and arg", []string{"ssh", "-p", "2222", "i-123", "22"}, "both as flag and argument"},
+		{"ssh bad flag port", []string{"ssh", "--port", "70000", "i-123"}, "invalid port"},
 		{"forward missing target", []string{"forward"}, "missing target"},
 		{"forward missing ports", []string{"forward", "i-123"}, "expected <local>"},
 		{"forward mix -L and positional", []string{"forward", "-L", "8080:80", "i-123", "8080", "80"}, "cannot combine -L"},
-		{"bad param format", []string{"-param", "noequals", "exec", "i-123", "ls"}, "key=value"},
-		{"empty param key", []string{"-param", "=val", "exec", "i-123", "ls"}, "key=value"},
+		{"bad param format", []string{"--param", "noequals", "exec", "i-123", "ls"}, "key=value"},
+		{"empty param key", []string{"--param", "=val", "exec", "i-123", "ls"}, "key=value"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -141,8 +141,9 @@ func TestRunArgumentValidation(t *testing.T) {
 func TestVersionAndHelp(t *testing.T) {
 	for _, args := range [][]string{
 		{"version"},
-		{"-version"},
+		{"--version"},
 		{"-h"},
+		{"--help"},
 		{"help"},
 		{"help", "shell"},
 		{"help", "exec"},
@@ -150,6 +151,7 @@ func TestVersionAndHelp(t *testing.T) {
 		{"help", "ssh"},
 		{"help", "version"},
 		{"exec", "-h"},
+		{"forward", "--help"},
 	} {
 		var out, errBuf bytes.Buffer
 		a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errBuf}
@@ -247,14 +249,15 @@ func TestExecEndToEnd(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	a, captured := newTestApp(srv, strings.NewReader(""), &stdout, &stderr)
 	err := a.run(t.Context(), []string{
-		"-profile", "prod",
-		"-param", "foo=bar",
+		"--profile", "prod",
+		"--param", "foo=bar",
 		"exec",
-		"-region", "us-west-2",
-		"-document", "CustomDoc",
-		"-reason", "audit",
-		"-param", "foo=baz",
-		"-fast",
+		"--region", "us-west-2",
+		"--document", "CustomDoc",
+		"--reason", "audit",
+		"--param", "foo=baz",
+		"--fast",
+		"-v",
 		"i-0123456789abcdef0", "uname", "-a",
 	})
 	var exit *ssmsession.ExitError
@@ -264,7 +267,7 @@ func TestExecEndToEnd(t *testing.T) {
 	if stdout.String() != "hello out\n" || stderr.String() != "hello err\n" {
 		t.Fatalf("stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
-	if captured.profile != "prod" || captured.region != "us-west-2" || !captured.fast {
+	if captured.profile != "prod" || captured.region != "us-west-2" || !captured.fast || !captured.verbose {
 		t.Fatalf("captured opts = %+v", captured)
 	}
 	if len(srv.Started) != 1 {
@@ -326,7 +329,8 @@ func TestSSHEndToEnd(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- a.run(t.Context(), []string{"ssh", "i-0123456789abcdef0", "2222"})
+		// Verify interspersed -p flag after target works with pflag.
+		done <- a.run(t.Context(), []string{"ssh", "i-0123456789abcdef0", "-p", "2222"})
 	}()
 
 	line, err := bufio.NewReader(stdoutR).ReadString('\n')
@@ -374,11 +378,12 @@ func TestForwardEndToEndMultipleSpecs(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
+		// Verify interspersed -L and --local flags after target work with pflag.
 		done <- a.run(ctx, []string{
 			"forward",
-			"-L", "127.0.0.1:0:80",
-			"-L", "127.0.0.1:0:db.internal:5432",
 			"i-0123456789abcdef0",
+			"-L", "127.0.0.1:0:80",
+			"--local", "127.0.0.1:0:db.internal:5432",
 		})
 	}()
 

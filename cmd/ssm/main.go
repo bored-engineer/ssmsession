@@ -16,7 +16,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/bored-engineer/ssmsession"
+	"github.com/spf13/pflag"
 	"golang.org/x/term"
 )
 
@@ -72,6 +72,8 @@ type paramFlag map[string][]string
 
 func (p *paramFlag) String() string { return "" }
 
+func (p *paramFlag) Type() string { return "key=value" }
+
 func (p *paramFlag) Set(s string) error {
 	k, v, ok := strings.Cut(s, "=")
 	if !ok || k == "" {
@@ -84,16 +86,16 @@ func (p *paramFlag) Set(s string) error {
 	return nil
 }
 
-func (o *commonOpts) register(fs *flag.FlagSet) {
+func (o *commonOpts) register(fs *pflag.FlagSet) {
 	fs.StringVar(&o.profile, "profile", o.profile, "AWS shared config profile")
 	fs.StringVar(&o.region, "region", o.region, "AWS region")
 	fs.StringVar(&o.document, "document", o.document, "SSM session document name")
 	fs.StringVar(&o.reason, "reason", o.reason, "reason recorded in SSM session history")
-	fs.Var(&o.params, "param", "additional document parameter as `key=value` (repeatable)")
+	fs.Var(&o.params, "param", "additional document parameter (repeatable)")
 	fs.BoolVar(&o.fast, "fast", o.fast, "disable the 1 MB/s outgoing send rate limit")
 	fs.DurationVar(&o.reconnectTimeout, "reconnect-timeout", o.reconnectTimeout, "timeout for resuming a lost connection")
 	fs.DurationVar(&o.closeTimeout, "close-timeout", o.closeTimeout, "timeout for flushing pending data on close")
-	fs.BoolVar(&o.verbose, "v", o.verbose, "enable debug logging to stderr")
+	fs.BoolVarP(&o.verbose, "verbose", "v", o.verbose, "enable debug logging to stderr")
 }
 
 func (a *app) client(ctx context.Context, opts *commonOpts) (*ssmsession.Client, error) {
@@ -132,14 +134,16 @@ func (a *app) run(ctx context.Context, args []string) error {
 	var opts commonOpts
 	var showVersion bool
 
-	root := flag.NewFlagSet("ssm", flag.ContinueOnError)
+	root := pflag.NewFlagSet("ssm", pflag.ContinueOnError)
+	root.SetInterspersed(false)
+	root.SortFlags = false
 	root.SetOutput(a.stderr)
 	opts.register(root)
 	root.BoolVar(&showVersion, "version", false, "print version and exit")
 	root.Usage = func() { a.rootUsage(a.stderr, root) }
 
 	if err := root.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+		if errors.Is(err, pflag.ErrHelp) {
 			return nil
 		}
 		return err
@@ -176,7 +180,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	}
 }
 
-func (a *app) rootUsage(w io.Writer, fs *flag.FlagSet) {
+func (a *app) rootUsage(w io.Writer, fs *pflag.FlagSet) {
 	fmt.Fprintln(w, "Usage: ssm [flags] <command> [flags] <target> [args...]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Commands:")
@@ -192,7 +196,8 @@ func (a *app) rootUsage(w io.Writer, fs *flag.FlagSet) {
 
 func (a *app) runHelp(args []string) error {
 	if len(args) == 0 {
-		fs := flag.NewFlagSet("ssm", flag.ContinueOnError)
+		fs := pflag.NewFlagSet("ssm", pflag.ContinueOnError)
+		fs.SortFlags = false
 		fs.SetOutput(a.stdout)
 		var opts commonOpts
 		opts.register(fs)
@@ -203,12 +208,12 @@ func (a *app) runHelp(args []string) error {
 	if len(args) > 1 {
 		return errors.New("usage: ssm help [command]")
 	}
-	// Delegate to the subcommand's own -h output on stdout.
+	// Delegate to the subcommand's own --help output on stdout.
 	sub := *a
 	sub.stderr = a.stdout
 	switch args[0] {
 	case "shell", "exec", "forward", "ssh":
-		return sub.run(context.Background(), []string{args[0], "-h"})
+		return sub.run(context.Background(), []string{args[0], "--help"})
 	case "version":
 		fmt.Fprintln(a.stdout, "Usage: ssm version")
 		return nil
@@ -218,7 +223,9 @@ func (a *app) runHelp(args []string) error {
 }
 
 func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := flag.NewFlagSet("ssm shell", flag.ContinueOnError)
+	fs := pflag.NewFlagSet("ssm shell", pflag.ContinueOnError)
+	fs.SetInterspersed(false)
+	fs.SortFlags = false
 	fs.SetOutput(a.stderr)
 	opts.register(fs)
 	fs.Usage = func() {
@@ -227,7 +234,7 @@ func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) err
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+		if errors.Is(err, pflag.ErrHelp) {
 			return nil
 		}
 		return err
@@ -286,13 +293,15 @@ func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) err
 }
 
 func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := flag.NewFlagSet("ssm exec", flag.ContinueOnError)
+	fs := pflag.NewFlagSet("ssm exec", pflag.ContinueOnError)
+	fs.SetInterspersed(false)
+	fs.SortFlags = false
 	fs.SetOutput(a.stderr)
-	opts.register(fs)
 	var merge bool
 	var timeout time.Duration
 	fs.BoolVar(&merge, "merge", false, "merge stderr into stdout (for legacy documents or agents older than 3.1.1511.0)")
 	fs.DurationVar(&timeout, "timeout", 0, "maximum time to wait for the command to finish")
+	opts.register(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(a.stderr, "Usage: ssm exec [flags] <target> <command...>")
 		fmt.Fprintln(a.stderr)
@@ -302,7 +311,7 @@ func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) erro
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+		if errors.Is(err, pflag.ErrHelp) {
 			return nil
 		}
 		return err
@@ -333,18 +342,19 @@ func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) erro
 }
 
 func (a *app) runSSH(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := flag.NewFlagSet("ssm ssh", flag.ContinueOnError)
+	fs := pflag.NewFlagSet("ssm ssh", pflag.ContinueOnError)
+	fs.SortFlags = false
 	fs.SetOutput(a.stderr)
-	opts.register(fs)
 	var port int
-	fs.IntVar(&port, "port", 0, "remote sshd port (default 22)")
+	fs.IntVarP(&port, "port", "p", 0, "remote sshd port (default 22)")
+	opts.register(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(a.stderr, "Usage: ssm ssh [flags] <target> [port]")
 		fmt.Fprintln(a.stderr)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+		if errors.Is(err, pflag.ErrHelp) {
 			return nil
 		}
 		return err

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"net"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bored-engineer/ssmsession"
+	"github.com/spf13/pflag"
 )
 
 type forwardSpec struct {
@@ -31,6 +31,8 @@ type forwardSpecsFlag []forwardSpec
 
 func (f *forwardSpecsFlag) String() string { return "" }
 
+func (f *forwardSpecsFlag) Type() string { return "[bind:]local:[host:]remote" }
+
 func (f *forwardSpecsFlag) Set(s string) error {
 	spec, err := parseForwardSpec(s)
 	if err != nil {
@@ -41,13 +43,14 @@ func (f *forwardSpecsFlag) Set(s string) error {
 }
 
 func (a *app) runForward(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := flag.NewFlagSet("ssm forward", flag.ContinueOnError)
+	fs := pflag.NewFlagSet("ssm forward", pflag.ContinueOnError)
+	fs.SortFlags = false
 	fs.SetOutput(a.stderr)
-	opts.register(fs)
 	var specs forwardSpecsFlag
 	var halfCloseTimeout time.Duration
-	fs.Var(&specs, "L", "port forward spec `[bind_addr:]local_port:[remote_host:]remote_port` (repeatable)")
+	fs.VarP(&specs, "local", "L", "port forward spec (repeatable)")
 	fs.DurationVar(&halfCloseTimeout, "half-close-timeout", 0, "how long to wait for output after a local client stops sending")
+	opts.register(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(a.stderr, "Usage:")
 		fmt.Fprintln(a.stderr, "  ssm forward [flags] <target> <local> [host:]<port>")
@@ -56,12 +59,12 @@ func (a *app) runForward(ctx context.Context, opts *commonOpts, args []string) e
 		fmt.Fprintln(a.stderr, "Examples:")
 		fmt.Fprintln(a.stderr, "  ssm forward i-0123456789abcdef0 8080 80")
 		fmt.Fprintln(a.stderr, "  ssm forward i-0123456789abcdef0 127.0.0.1:5432 db.internal:5432")
-		fmt.Fprintln(a.stderr, "  ssm forward -L 8080:80 -L 5432:db.internal:5432 i-0123456789abcdef0")
+		fmt.Fprintln(a.stderr, "  ssm forward i-0123456789abcdef0 -L 8080:80 -L 5432:db.internal:5432")
 		fmt.Fprintln(a.stderr)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+		if errors.Is(err, pflag.ErrHelp) {
 			return nil
 		}
 		return err

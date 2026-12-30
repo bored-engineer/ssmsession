@@ -11,6 +11,7 @@ require (
 	github.com/aws/smithy-go v1.33.0
 	github.com/coder/websocket v1.8.17
 	github.com/google/uuid v1.6.0
+	github.com/spf13/pflag v1.1.0
 	github.com/xtaci/smux v1.5.50
 	golang.org/x/term v0.49.0
 )
