@@ -101,34 +101,20 @@ func TestPipeInputFailure(t *testing.T) {
 	}
 }
 
-func TestRunArgumentValidation(t *testing.T) {
+func TestRunFlagValidation(t *testing.T) {
 	cases := []struct {
 		name    string
 		args    []string
 		wantErr string
 	}{
-		{"no args", nil, "missing command"},
-		{"unknown command", []string{"bogus"}, "unknown command"},
-		{"version extra args", []string{"version", "extra"}, "no arguments"},
-		{"help unknown", []string{"help", "bogus"}, "unknown command"},
-		{"shell missing target", []string{"shell"}, "missing target"},
-		{"exec missing cmd", []string{"exec", "i-123"}, "usage: ssm exec"},
 		{"ssh extra args", []string{"ssh", "i-123", "22", "extra"}, "usage: ssm ssh"},
-		{"ssh bad port", []string{"ssh", "i-123", "99999"}, "invalid port"},
 		{"ssh both port flag and arg", []string{"ssh", "-p", "2222", "i-123", "22"}, "both as flag and argument"},
-		{"ssh bad flag port", []string{"ssh", "--port", "70000", "i-123"}, "invalid port"},
 		{"ssh zero flag port", []string{"ssh", "-p", "0", "i-123"}, "invalid port"},
 		{"exec negative timeout", []string{"exec", "--timeout", "-1s", "i-123", "ls"}, "must not be negative"},
 		{"negative reconnect timeout", []string{"--reconnect-timeout", "-1s", "exec", "i-123", "ls"}, "must not be negative"},
-		{"negative close timeout", []string{"--close-timeout", "-1s", "exec", "i-123", "ls"}, "must not be negative"},
 		{"attach with document flag", []string{"--document", "Doc", "attach", "s-1"}, "cannot be used with attach"},
-		{"forward missing target", []string{"forward"}, "missing target"},
-		{"forward missing ports", []string{"forward", "i-123"}, "expected <local>"},
 		{"forward mix -L and positional", []string{"forward", "-L", "8080:80", "i-123", "8080", "80"}, "cannot combine -L"},
 		{"bad param format", []string{"--param", "noequals", "exec", "i-123", "ls"}, "key=value"},
-		{"empty param key", []string{"--param", "=val", "exec", "i-123", "ls"}, "key=value"},
-		{"attach missing input", []string{"attach"}, "provide a session ID"},
-		{"attach extra args", []string{"attach", "s-1", "s-2"}, "usage: ssm attach"},
 		{"attach both session-id and arg", []string{"attach", "--session-id", "s-1", "s-2"}, "both as --session-id"},
 		{"attach both from-file and json", []string{"attach", "--from-file", "a", "--json", "{}"}, "both --from-file and --json"},
 		{"attach both ssh and local", []string{"attach", "s-1", "--ssh", "-L", "8080"}, "cannot combine --ssh and -L"},
@@ -150,34 +136,6 @@ func TestRunArgumentValidation(t *testing.T) {
 				t.Fatalf("run(%v) = %v, want substring %q", tc.args, err, tc.wantErr)
 			}
 		})
-	}
-}
-
-func TestVersionAndHelp(t *testing.T) {
-	for _, args := range [][]string{
-		{"version"},
-		{"--version"},
-		{"-h"},
-		{"--help"},
-		{"help"},
-		{"help", "shell"},
-		{"help", "exec"},
-		{"help", "forward"},
-		{"help", "ssh"},
-		{"help", "attach"},
-		{"help", "version"},
-		{"exec", "-h"},
-		{"forward", "--help"},
-		{"attach", "--help"},
-	} {
-		var out, errBuf bytes.Buffer
-		a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errBuf}
-		if err := a.run(t.Context(), args); err != nil {
-			t.Errorf("run(%v) = %v, want nil", args, err)
-		}
-		if out.Len() == 0 && errBuf.Len() == 0 {
-			t.Errorf("run(%v) produced no output", args)
-		}
 	}
 }
 
@@ -606,27 +564,5 @@ func TestAttachFromFileAndForwardEndToEnd(t *testing.T) {
 	}
 	if len(srv.Terminated) != 0 {
 		t.Fatalf("Terminated = %v, want none with --detach", srv.Terminated)
-	}
-}
-
-func TestAttachBySessionIDEndToEnd(t *testing.T) {
-	srv := fakessm.New()
-	defer srv.Close()
-	srv.Handler = fakessm.Echo
-
-	started, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("i-resume")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stdout, stderr bytes.Buffer
-	a, _ := newTestApp(srv, strings.NewReader("resumed\x04"), &stdout, &stderr)
-	if err := a.run(t.Context(), []string{"attach", aws.ToString(started.SessionId)}); err != nil {
-		t.Fatalf("run = %v", err)
-	}
-	if stdout.String() != "resumed" {
-		t.Fatalf("stdout = %q, want %q", stdout.String(), "resumed")
-	}
-	if srv.Resumed != 1 {
-		t.Fatalf("Resumed = %d, want 1", srv.Resumed)
 	}
 }

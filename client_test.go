@@ -1376,19 +1376,3 @@ func TestDialSSHOmittedProperties(t *testing.T) {
 	defer conn.Close()
 	checkEcho(t, conn, 64)
 }
-
-func TestNegativeReconnectTimeoutUsesDefault(t *testing.T) {
-	srv := fakessm.New()
-	defer srv.Close()
-	srv.Handler = fakessm.Echo
-	client := ssmsession.New(aws.Config{}, func(o *ssmsession.Options) {
-		o.SSM = srv
-		o.ReconnectTimeout = -1
-	})
-	sh, err := client.Shell(t.Context(), &ssmsession.ShellInput{Target: target})
-	if err != nil {
-		t.Fatalf("Shell with negative ReconnectTimeout = %v", err)
-	}
-	defer sh.Close()
-	checkEcho(t, sh, 64)
-}

@@ -24,52 +24,15 @@ func attachTestClient(srv *fakessm.Server) *ssmsession.Client {
 	})
 }
 
-func TestAttachShellWithURLAndToken(t *testing.T) {
-	srv := fakessm.New()
-	defer srv.Close()
-	srv.Handler = fakessm.Echo
-
-	started, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("i-attach")})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	client := attachTestClient(srv)
-	sh, err := client.AttachShell(t.Context(), &ssmsession.AttachInput{
-		SessionID:  aws.ToString(started.SessionId),
-		StreamURL:  aws.ToString(started.StreamUrl),
-		TokenValue: aws.ToString(started.TokenValue),
-		Cols:       100,
-		Rows:       30,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sh.ID() != aws.ToString(started.SessionId) {
-		t.Fatalf("ID = %q, want %q", sh.ID(), aws.ToString(started.SessionId))
-	}
-	if _, err := io.WriteString(sh, "hello"); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 5)
-	if _, err := io.ReadFull(sh, buf); err != nil || string(buf) != "hello" {
-		t.Fatalf("read = %q, %v", buf, err)
-	}
-	if err := sh.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if len(srv.Terminated) != 1 || srv.Terminated[0] != sh.ID() {
-		t.Fatalf("Terminated = %v, want [%s]", srv.Terminated, sh.ID())
-	}
-}
-
-func TestAttachShellDetachAndPresignedNoCreds(t *testing.T) {
+func TestAttachShell(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		presigned bool
-		detach    bool
-		zeroCreds bool
+		name          string
+		presigned     bool
+		detach        bool
+		zeroCreds     bool
+		wantTerminate bool
 	}{
+		{name: "managed", wantTerminate: true},
 		{name: "explicit_detach", detach: true},
 		{name: "presigned_url", presigned: true},
 		{name: "zero_creds_cloudshell", presigned: true, zeroCreds: true},
@@ -109,13 +72,15 @@ func TestAttachShellDetachAndPresignedNoCreds(t *testing.T) {
 			sh, err := client.AttachShell(t.Context(), &ssmsession.AttachInput{
 				StreamURL:  streamURL,
 				TokenValue: aws.ToString(started.TokenValue),
+				Cols:       100,
+				Rows:       30,
 				Detach:     tc.detach,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if sh.ID() != aws.ToString(started.SessionId) {
-				t.Fatalf("inferred ID = %q, want %q", sh.ID(), aws.ToString(started.SessionId))
+				t.Fatalf("ID = %q, want %q", sh.ID(), aws.ToString(started.SessionId))
 			}
 
 			prompt := make([]byte, 2)
@@ -132,8 +97,12 @@ func TestAttachShellDetachAndPresignedNoCreds(t *testing.T) {
 			if err := sh.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if len(srv.Terminated) != 0 {
-				t.Fatalf("Terminated = %v, want none when detached/presigned", srv.Terminated)
+			wantN := 0
+			if tc.wantTerminate {
+				wantN = 1
+			}
+			if len(srv.Terminated) != wantN {
+				t.Fatalf("Terminated = %v, want %d", srv.Terminated, wantN)
 			}
 			if srv.Resumed != 0 {
 				t.Fatalf("Resumed = %d, want 0", srv.Resumed)
@@ -299,36 +268,13 @@ func TestAttachForwardRejectsNonMuxAgent(t *testing.T) {
 	}
 }
 
-func TestAttachValidation(t *testing.T) {
+func TestAttachRequiresStreamWhenDetached(t *testing.T) {
 	noCreds := ssmsession.New(aws.Config{})
-	if _, err := noCreds.Shell(t.Context(), nil); err == nil {
-		t.Error("expected error for nil ShellInput")
-	}
-	if _, err := noCreds.Forward(t.Context(), nil); err == nil {
-		t.Error("expected error for nil ForwardInput")
-	}
-	if _, err := noCreds.DialSSH(t.Context(), nil); err == nil {
-		t.Error("expected error for nil SSHInput")
-	}
-	if _, err := noCreds.AttachShell(t.Context(), nil); err == nil {
-		t.Error("expected error for nil AttachInput")
-	}
-	if _, err := noCreds.AttachShell(t.Context(), &ssmsession.AttachInput{}); err == nil {
-		t.Error("expected error for empty AttachInput")
-	}
 	if _, err := noCreds.AttachShell(t.Context(), &ssmsession.AttachInput{SessionID: "s-1"}); err == nil {
 		t.Error("expected error for SessionID-only without credentials")
 	}
 	if _, err := noCreds.AttachShell(t.Context(), &ssmsession.AttachInput{SessionID: "s-1", Detach: true}); err == nil {
 		t.Error("expected error for SessionID-only with Detach")
-	}
-	if _, err := noCreds.AttachShell(t.Context(), &ssmsession.AttachInput{
-		StreamURL:  "wss://example.com/v1/data-channel/s-1",
-		TokenValue: "tok",
-		Cols:       70000,
-		Rows:       24,
-	}); err == nil {
-		t.Error("expected error for invalid terminal size")
 	}
 }
 

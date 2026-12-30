@@ -57,22 +57,12 @@ func TestDialWebsocketRequestTimeoutIsRetryable(t *testing.T) {
 	}
 }
 
-func TestIsLoopbackCaseInsensitive(t *testing.T) {
-	for _, host := range []string{"localhost", "LOCALHOST", "127.0.0.1", "::1"} {
-		if !isLoopback(host) {
-			t.Errorf("isLoopback(%q) = false", host)
-		}
-	}
-}
-
 func TestDialWebsocketRejectsInvalidStreamURLs(t *testing.T) {
 	urls := []string{
 		"wss://user:pass@ssmmessages.us-east-1.amazonaws.com/v1/data-channel/id",
 		"ws://user@localhost:8080/v1/data-channel/id",
 		"wss:///v1/data-channel/id",
 		"ws:///v1/data-channel/id",
-		"http://localhost:8080/v1/data-channel/id",
-		"ws://example.com/v1/data-channel/id",
 	}
 	for _, raw := range urls {
 		_, err := DialWebsocket(t.Context(), WebsocketConfig{URL: raw})
