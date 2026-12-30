@@ -87,6 +87,7 @@ func (s *Server) Close() {
 	for _, a := range agents {
 		a.cancel()
 		a.Disconnect()
+		a.started.Do(func() {}) // a late connection must not start it anymore
 		a.wg.Wait()
 	}
 	s.http.Close()
