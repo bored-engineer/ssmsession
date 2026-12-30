@@ -101,14 +101,12 @@ func TestAttachShellDetachAndPresignedNoCreds(t *testing.T) {
 
 			var client *ssmsession.Client
 			if tc.zeroCreds {
-				// No AWS credentials or SSM client at all (pure presigned CloudShell case).
 				client = ssmsession.New(aws.Config{}, func(o *ssmsession.Options) { o.SendInterval = 0 })
 			} else {
 				client = attachTestClient(srv)
 			}
 
 			sh, err := client.AttachShell(t.Context(), &ssmsession.AttachInput{
-				// Deliberately omit SessionID to verify URL path inference.
 				StreamURL:  streamURL,
 				TokenValue: aws.ToString(started.TokenValue),
 				Detach:     tc.detach,
@@ -353,7 +351,7 @@ func TestAttachDetachedDropFailsImmediately(t *testing.T) {
 	client := ssmsession.New(aws.Config{Region: "us-east-1"}, func(o *ssmsession.Options) {
 		o.SSM = srv
 		o.SendInterval = 0
-		o.ReconnectTimeout = time.Minute // must fail immediately, not wait a minute
+		o.ReconnectTimeout = time.Minute
 	})
 	sh, err := client.AttachShell(t.Context(), &ssmsession.AttachInput{
 		SessionID:  aws.ToString(started.SessionId),

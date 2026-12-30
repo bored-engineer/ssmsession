@@ -15,7 +15,6 @@ func TestSessionCipherRoundTripAndCounterNonces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Agent encrypts with first half and decrypts with second half (opposite of client).
 	var swapped [dataKeySize]byte
 	copy(swapped[:32], key[32:])
 	copy(swapped[32:], key[:32])
@@ -24,7 +23,6 @@ func TestSessionCipherRoundTripAndCounterNonces(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify carry propagation across byte boundaries and full wrap-around.
 	client.nonce = [12]byte{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	wantNonces := [][12]byte{
 		{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},

@@ -966,8 +966,6 @@ func (c *Channel) process(m *message.Message) error {
 	}
 
 	if c.sawHandshake && !c.isReady {
-		// Ignore data frames sent before HandshakeComplete so a misbehaving
-		// peer cannot fill c.recv and deadlock Open.
 		return nil
 	}
 

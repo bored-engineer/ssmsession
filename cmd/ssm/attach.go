@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,32 +25,23 @@ type attachSessionJSON struct {
 	Session    *attachSessionJSON `json:"Session"`
 }
 
-func parseAttachJSON(data []byte) (sessionID, streamURL, tokenValue, target string, err error) {
+func parseAttachJSON(data []byte) (attachSessionJSON, error) {
 	var raw attachSessionJSON
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return "", "", "", "", fmt.Errorf("parsing session JSON: %w", err)
+		return attachSessionJSON{}, fmt.Errorf("parsing session JSON: %w", err)
 	}
 	if raw.Session != nil {
-		if raw.SessionID == "" {
-			raw.SessionID = raw.Session.SessionID
-		}
-		if raw.StreamURL == "" {
-			raw.StreamURL = raw.Session.StreamURL
-		}
-		if raw.TokenValue == "" {
-			raw.TokenValue = raw.Session.TokenValue
-		}
-		if raw.Target == "" {
-			raw.Target = raw.Session.Target
-		}
+		raw.SessionID = cmp.Or(raw.SessionID, raw.Session.SessionID)
+		raw.StreamURL = cmp.Or(raw.StreamURL, raw.Session.StreamURL)
+		raw.TokenValue = cmp.Or(raw.TokenValue, raw.Session.TokenValue)
+		raw.Target = cmp.Or(raw.Target, raw.Session.Target)
+		raw.Session = nil
 	}
-	return raw.SessionID, raw.StreamURL, raw.TokenValue, raw.Target, nil
+	return raw, nil
 }
 
 func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := pflag.NewFlagSet("ssm attach", pflag.ContinueOnError)
-	fs.SortFlags = false
-	fs.SetOutput(a.stderr)
+	fs := newFlagSet("ssm attach", a.stderr)
 
 	var (
 		sessionID        string
@@ -111,7 +103,6 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 	if asSSH && localAddr != "" {
 		return errors.New("cannot combine --ssh and -L/--local")
 	}
-
 	if opts.document != "" || opts.reason != "" || len(opts.params) > 0 {
 		return errors.New("--document, --reason, and --param cannot be used with attach")
 	}
@@ -119,8 +110,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		return err
 	}
 
-	// Start from environment variables, then overlay JSON, then explicit flags.
-	var jSessionID, jStreamURL, jToken, jTarget string
+	var parsed attachSessionJSON
 	var jsonBytes []byte
 	switch {
 	case fromFile != "":
@@ -135,28 +125,21 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 	}
 	if len(jsonBytes) > 0 {
 		var err error
-		jSessionID, jStreamURL, jToken, jTarget, err = parseAttachJSON(jsonBytes)
-		if err != nil {
+		if parsed, err = parseAttachJSON(jsonBytes); err != nil {
 			return err
 		}
 	}
 
 	if sessionID == "" {
 		if streamURL != "" {
-			sessionID = jSessionID
+			sessionID = parsed.SessionID
 		} else {
-			sessionID = firstNonEmpty(jSessionID, os.Getenv("SSM_SESSION_ID"))
+			sessionID = cmp.Or(parsed.SessionID, os.Getenv("SSM_SESSION_ID"))
 		}
 	}
-	if streamURL == "" {
-		streamURL = firstNonEmpty(jStreamURL, os.Getenv("SSM_STREAM_URL"))
-	}
-	if tokenValue == "" {
-		tokenValue = firstNonEmpty(jToken, os.Getenv("SSM_TOKEN_VALUE"))
-	}
-	if target == "" {
-		target = jTarget
-	}
+	streamURL = cmp.Or(streamURL, parsed.StreamURL, os.Getenv("SSM_STREAM_URL"))
+	tokenValue = cmp.Or(tokenValue, parsed.TokenValue, os.Getenv("SSM_TOKEN_VALUE"))
+	target = cmp.Or(target, parsed.Target)
 
 	if (streamURL == "" || tokenValue == "") && sessionID == "" {
 		fs.Usage()
@@ -167,7 +150,6 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 	var err error
 	if a.newClient == nil && streamURL != "" && tokenValue != "" && hasPresignedSig(streamURL) &&
 		opts.profile == "" && opts.region == "" && target == "" {
-		// Presigned URLs (e.g. AWS CloudShell) need no AWS credentials or config.
 		client = ssmsession.New(aws.Config{}, a.clientOptions(opts)...)
 	} else {
 		client, err = a.client(ctx, opts)
@@ -231,15 +213,6 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		}
 		return a.serveShell(ctx, sh, isTTY, fd, in.Cols, in.Rows, eofSeq)
 	}
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func hasPresignedSig(raw string) bool {

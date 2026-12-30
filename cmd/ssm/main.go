@@ -1,17 +1,4 @@
 // Command ssm is a standalone AWS Systems Manager Session Manager client.
-//
-//	ssm [flags] shell [flags] <target> [command...]
-//	ssm [flags] exec [flags] <target> <command...>
-//	ssm [flags] forward [flags] <target> <local> [host:]<port>
-//	ssm [flags] forward [flags] -L <[bind:]local:[host:]remote> ... <target>
-//	ssm [flags] ssh [flags] <target> [port]
-//	ssm [flags] attach [flags] [session-id]
-//	ssm version
-//
-// The ssh subcommand is designed for use as an OpenSSH ProxyCommand:
-//
-//	Host i-* mi-*
-//	    ProxyCommand ssm ssh %h %p
 package main
 
 import (
@@ -36,11 +23,7 @@ func main() {
 	ctx, stop := notifySignals(context.Background())
 	defer stop()
 
-	a := &app{
-		stdin:  os.Stdin,
-		stdout: os.Stdout,
-		stderr: os.Stderr,
-	}
+	a := &app{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
 	err := a.run(ctx, os.Args[1:])
 	if exit := (*ssmsession.ExitError)(nil); errors.As(err, &exit) {
 		os.Exit(exit.Code)
@@ -72,8 +55,7 @@ type commonOpts struct {
 type paramFlag map[string][]string
 
 func (p *paramFlag) String() string { return "" }
-
-func (p *paramFlag) Type() string { return "key=value" }
+func (p *paramFlag) Type() string   { return "key=value" }
 
 func (p *paramFlag) Set(s string) error {
 	k, v, ok := strings.Cut(s, "=")
@@ -87,6 +69,13 @@ func (p *paramFlag) Set(s string) error {
 	return nil
 }
 
+func newFlagSet(name string, out io.Writer) *pflag.FlagSet {
+	fs := pflag.NewFlagSet(name, pflag.ContinueOnError)
+	fs.SortFlags = false
+	fs.SetOutput(out)
+	return fs
+}
+
 func (o *commonOpts) registerClient(fs *pflag.FlagSet) {
 	fs.StringVar(&o.profile, "profile", o.profile, "AWS shared config profile")
 	fs.StringVar(&o.region, "region", o.region, "AWS region")
@@ -97,15 +86,10 @@ func (o *commonOpts) registerClient(fs *pflag.FlagSet) {
 }
 
 func (o *commonOpts) register(fs *pflag.FlagSet) {
-	fs.StringVar(&o.profile, "profile", o.profile, "AWS shared config profile")
-	fs.StringVar(&o.region, "region", o.region, "AWS region")
+	o.registerClient(fs)
 	fs.StringVar(&o.document, "document", o.document, "SSM session document name")
 	fs.StringVar(&o.reason, "reason", o.reason, "reason recorded in SSM session history")
 	fs.Var(&o.params, "param", "additional document parameter (repeatable)")
-	fs.BoolVar(&o.fast, "fast", o.fast, "disable the 1 MB/s outgoing send rate limit")
-	fs.DurationVar(&o.reconnectTimeout, "reconnect-timeout", o.reconnectTimeout, "timeout for resuming a lost connection")
-	fs.DurationVar(&o.closeTimeout, "close-timeout", o.closeTimeout, "timeout for flushing pending data on close")
-	fs.BoolVarP(&o.verbose, "verbose", "v", o.verbose, "enable debug logging to stderr")
 }
 
 func (o *commonOpts) validate() error {
@@ -161,10 +145,8 @@ func (a *app) run(ctx context.Context, args []string) error {
 	var opts commonOpts
 	var showVersion bool
 
-	root := pflag.NewFlagSet("ssm", pflag.ContinueOnError)
+	root := newFlagSet("ssm", a.stderr)
 	root.SetInterspersed(false)
-	root.SortFlags = false
-	root.SetOutput(a.stderr)
 	opts.register(root)
 	root.BoolVar(&showVersion, "version", false, "print version and exit")
 	root.Usage = func() { a.rootUsage(a.stderr, root) }
@@ -226,9 +208,7 @@ func (a *app) rootUsage(w io.Writer, fs *pflag.FlagSet) {
 
 func (a *app) runHelp(args []string) error {
 	if len(args) == 0 {
-		fs := pflag.NewFlagSet("ssm", pflag.ContinueOnError)
-		fs.SortFlags = false
-		fs.SetOutput(a.stdout)
+		fs := newFlagSet("ssm", a.stdout)
 		var opts commonOpts
 		opts.register(fs)
 		fs.Bool("version", false, "print version and exit")
@@ -238,7 +218,6 @@ func (a *app) runHelp(args []string) error {
 	if len(args) > 1 {
 		return errors.New("usage: ssm help [command]")
 	}
-	// Delegate to the subcommand's own --help output on stdout.
 	sub := *a
 	sub.stderr = a.stdout
 	switch args[0] {
@@ -253,10 +232,8 @@ func (a *app) runHelp(args []string) error {
 }
 
 func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := pflag.NewFlagSet("ssm shell", pflag.ContinueOnError)
+	fs := newFlagSet("ssm shell", a.stderr)
 	fs.SetInterspersed(false)
-	fs.SortFlags = false
-	fs.SetOutput(a.stderr)
 	opts.register(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(a.stderr, "Usage: ssm shell [flags] <target> [command...]")
@@ -319,7 +296,6 @@ func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, 
 		})
 	}
 	err := a.pipe(pipeCtx, sh, func() {
-		// The remote side is a terminal, which has no end of input.
 		if eofSeq != "" {
 			_, _ = io.WriteString(sh, eofSeq)
 		} else {
@@ -333,10 +309,8 @@ func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, 
 }
 
 func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := pflag.NewFlagSet("ssm exec", pflag.ContinueOnError)
+	fs := newFlagSet("ssm exec", a.stderr)
 	fs.SetInterspersed(false)
-	fs.SortFlags = false
-	fs.SetOutput(a.stderr)
 	var merge bool
 	var timeout time.Duration
 	fs.BoolVar(&merge, "merge", false, "merge stderr into stdout (for legacy documents or agents older than 3.1.1511.0)")
@@ -385,9 +359,7 @@ func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) erro
 }
 
 func (a *app) runSSH(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := pflag.NewFlagSet("ssm ssh", pflag.ContinueOnError)
-	fs.SortFlags = false
-	fs.SetOutput(a.stderr)
+	fs := newFlagSet("ssm ssh", a.stderr)
 	var port int
 	fs.IntVarP(&port, "port", "p", 0, "remote sshd port (default 22)")
 	opts.register(fs)
@@ -433,14 +405,11 @@ func (a *app) runSSH(ctx context.Context, opts *commonOpts, args []string) error
 	if err != nil {
 		return err
 	}
-	// OpenSSH is done when it closes standard input.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	return a.pipe(ctx, conn, cancel)
 }
 
-// pipe connects stdin and stdout to rw until the remote side ends it or the
-// input cannot be copied. inputEnded is called when stdin reaches EOF.
 func (a *app) pipe(ctx context.Context, rw io.ReadWriteCloser, inputEnded func()) error {
 	inc := make(chan error, 1)
 	go func() {
@@ -449,8 +418,6 @@ func (a *app) pipe(ctx context.Context, rw io.ReadWriteCloser, inputEnded func()
 			inputEnded()
 			return
 		}
-		// Input can't be sent after the remote side ended the session, but there
-		// may be more output to copy.
 		if s, ok := rw.(interface{ Err() error }); ok && s.Err() != nil {
 			return
 		}

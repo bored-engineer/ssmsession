@@ -346,7 +346,6 @@ func TestSSHEndToEnd(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		// Verify interspersed -p flag after target works with pflag.
 		done <- a.run(t.Context(), []string{"ssh", "i-0123456789abcdef0", "-p", "2222"})
 	}()
 
@@ -395,7 +394,6 @@ func TestForwardEndToEndMultipleSpecs(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		// Verify interspersed -L and --local flags after target work with pflag.
 		done <- a.run(ctx, []string{
 			"forward",
 			"i-0123456789abcdef0",
@@ -474,12 +472,12 @@ func TestParseAttachJSON(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			id, u, tok, tgt, err := parseAttachJSON([]byte(tc.input))
+			got, err := parseAttachJSON([]byte(tc.input))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if id != tc.wantID || u != tc.wantURL || tok != tc.wantToken || tgt != tc.wantTgt {
-				t.Fatalf("got (%q,%q,%q,%q), want (%q,%q,%q,%q)", id, u, tok, tgt, tc.wantID, tc.wantURL, tc.wantToken, tc.wantTgt)
+			if got.SessionID != tc.wantID || got.StreamURL != tc.wantURL || got.TokenValue != tc.wantToken || got.Target != tc.wantTgt {
+				t.Fatalf("got %+v, want (%q,%q,%q,%q)", got, tc.wantID, tc.wantURL, tc.wantToken, tc.wantTgt)
 			}
 		})
 	}
@@ -506,8 +504,6 @@ func TestAttachPresignedZeroCredsEndToEnd(t *testing.T) {
 	q.Set("X-Amz-Signature", "sig")
 	u.RawQuery = q.Encode()
 
-	// Exercise the real production zero-credential path (newClient == nil),
-	// and verify stale SSM_SESSION_JSON / SSM_SESSION_ID are ignored when --url/--token are given.
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 	t.Setenv("SSM_SESSION_JSON", "{invalid")
 	t.Setenv("SSM_SESSION_ID", "stale-env-id")

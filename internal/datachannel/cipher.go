@@ -45,9 +45,7 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// seal returns the nonce followed by the ciphertext. Nonces are generated from
-// a randomly initialized 96-bit counter, avoiding the random-nonce birthday
-// bound on long sessions (NIST SP 800-38D).
+// seal returns the nonce followed by the ciphertext.
 func (c *sessionCipher) seal(plaintext []byte) []byte {
 	nonce := make([]byte, len(c.nonce), len(c.nonce)+len(plaintext)+c.enc.Overhead())
 	c.mu.Lock()

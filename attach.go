@@ -15,43 +15,30 @@ import (
 	"github.com/bored-engineer/ssmsession/internal/message"
 )
 
-// AttachInput describes an SSM session that was already started out of band,
-// for example by AWS CloudShell, ecs:ExecuteCommand, or an external
-// ssm:StartSession call.
+// AttachInput describes a session started out of band (for example by AWS
+// CloudShell, ecs:ExecuteCommand, or an external ssm:StartSession call).
 type AttachInput struct {
-	// SessionID identifies the session. It is required if StreamURL or
-	// TokenValue is empty (so they can be obtained via ssm:ResumeSession), or
-	// when the session is resumed or terminated via the SSM API. When omitted
-	// with a StreamURL, it is inferred from the URL path if possible.
+	// SessionID identifies the session. Required if StreamURL or TokenValue is
+	// empty; otherwise inferred from StreamURL when omitted.
 	SessionID string
-	// StreamURL and TokenValue are the data channel websocket URL and token
-	// returned when the session was created. If either is empty, they are
-	// fetched using ssm:ResumeSession.
+	// StreamURL and TokenValue are the data channel endpoint and token. If
+	// either is empty, they are fetched with ssm:ResumeSession.
 	StreamURL  string
 	TokenValue string
-	// Target is optional and only used as the aws:ssm:TargetId KMS encryption
-	// context when the session uses KMS encryption, and in [Addr] for attached
-	// port sessions.
+	// Target is optional and only used as aws:ssm:TargetId for KMS encryption
+	// and in [Addr] for attached port sessions.
 	Target string
-	// Cols and Rows are the initial terminal size for [Client.AttachShell], if
-	// set. Neither may exceed 65535.
+	// Cols and Rows are the initial terminal size for [Client.AttachShell].
 	Cols, Rows int
 	// HalfCloseTimeout configures [Forwarder.Serve] for [Client.AttachForward].
-	// See [ForwardInput.HalfCloseTimeout].
 	HalfCloseTimeout time.Duration
-	// Detach disables ssm:ResumeSession and ssm:TerminateSession calls, leaving
-	// session lifecycle management to the external creator (such as AWS
-	// CloudShell). On Close, the websocket is closed after flushing pending
-	// writes without terminating the session.
-	//
-	// Detach is implied when StreamURL is presigned (contains X-Amz-Signature)
-	// or when the client has no AWS credentials.
+	// Detach disables ssm:ResumeSession and ssm:TerminateSession calls. It is
+	// implied when StreamURL is presigned (X-Amz-Signature) or when the client
+	// has no AWS credentials.
 	Detach bool
 }
 
-// AttachShell attaches to an already-started interactive shell or command
-// session (Standard_Stream or InteractiveCommands), such as an AWS CloudShell
-// or ecs:ExecuteCommand session.
+// AttachShell attaches to an already-started shell or interactive command session.
 func (c *Client) AttachShell(ctx context.Context, in *AttachInput) (*Shell, error) {
 	if in == nil {
 		return nil, errors.New("ssmsession: AttachInput is required")
@@ -72,8 +59,7 @@ func (c *Client) AttachShell(ctx context.Context, in *AttachInput) (*Shell, erro
 	return sh, nil
 }
 
-// AttachSSH attaches to an already-started raw Port session (such as
-// AWS-StartSSHSession) and returns it as a [Conn].
+// AttachSSH attaches to an already-started raw Port session.
 func (c *Client) AttachSSH(ctx context.Context, in *AttachInput) (*Conn, error) {
 	if in == nil {
 		return nil, errors.New("ssmsession: AttachInput is required")
@@ -86,10 +72,8 @@ func (c *Client) AttachSSH(ctx context.Context, in *AttachInput) (*Conn, error) 
 	return newStreamConn(s, Addr{Target: in.Target, Host: props.Host, Port: port}), nil
 }
 
-// AttachForward attaches to an already-started multiplexed Port session
-// (LocalPortForwarding) and returns a [Forwarder]. It requires agent 3.0.222.0
-// or later (agents without multiplexing require starting a new session per
-// connection).
+// AttachForward attaches to an already-started multiplexed Port session. It
+// requires agent 3.0.222.0 or later.
 func (c *Client) AttachForward(ctx context.Context, in *AttachInput) (*Forwarder, error) {
 	if in == nil {
 		return nil, errors.New("ssmsession: AttachInput is required")
@@ -149,31 +133,24 @@ func (c *Client) attachPort(ctx context.Context, in *AttachInput, want string) (
 
 func (c *Client) attach(ctx context.Context, in *AttachInput, want ...message.SessionType) (*session, error) {
 	hasStream := in.StreamURL != "" && in.TokenValue != ""
-	presigned := isPresignedURL(in.StreamURL)
-	noSSM := in.Detach || presigned || !c.hasSSM()
+	detached := in.Detach || isPresignedURL(in.StreamURL) || !c.hasSSM()
 
 	if !hasStream {
 		if in.SessionID == "" {
 			return nil, errors.New("ssmsession: SessionID is required when StreamURL or TokenValue is empty")
 		}
-		if noSSM {
+		if detached {
 			return nil, errors.New("ssmsession: StreamURL and TokenValue are required when Detach is set or no AWS credentials are configured")
 		}
 	}
 
-	sessionID := in.SessionID
-	if sessionID == "" {
-		sessionID = sessionIDFromStreamURL(in.StreamURL)
-	}
-
 	s, err := c.openSession(ctx, openParams{
-		sessionID:   sessionID,
+		sessionID:   cmp.Or(in.SessionID, sessionIDFromStreamURL(in.StreamURL)),
 		target:      in.Target,
 		streamURL:   in.StreamURL,
 		tokenValue:  in.TokenValue,
 		resumeFirst: !hasStream,
-		noSSM:       noSSM,
-		noTerminate: noSSM,
+		detached:    detached,
 	})
 	if err != nil {
 		return nil, err
@@ -198,15 +175,12 @@ func isPresignedURL(raw string) bool {
 	return err == nil && u.Query().Has("X-Amz-Signature")
 }
 
-// sessionIDFromStreamURL extracts the session ID from an MGS stream URL path
-// of the form /v1/data-channel/<session-id>.
 func sessionIDFromStreamURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}
-	const prefix = "/v1/data-channel/"
-	if rest, ok := strings.CutPrefix(u.Path, prefix); ok {
+	if rest, ok := strings.CutPrefix(u.Path, "/v1/data-channel/"); ok {
 		id, _, _ := strings.Cut(rest, "/")
 		return id
 	}

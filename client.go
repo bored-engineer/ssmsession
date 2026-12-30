@@ -152,12 +152,12 @@ type Handshake struct {
 // session is embedded by the exported types. Its exported methods are part of
 // their API, so it must not export access to the payloads they consume.
 type session struct {
-	client      *Client
-	id          string
-	ch          *datachannel.Channel
-	noTerminate bool
+	client   *Client
+	id       string
+	ch       *datachannel.Channel
+	detached bool
 
-	closing   atomic.Bool // Close was called before the session ended
+	closing   atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -168,8 +168,7 @@ type openParams struct {
 	streamURL   string
 	tokenValue  string
 	resumeFirst bool
-	noSSM       bool
-	noTerminate bool
+	detached    bool
 }
 
 // startAny starts a session and waits for the agent to accept it. ctx only
@@ -188,7 +187,7 @@ func (c *Client) startAny(ctx context.Context, in *ssm.StartSessionInput) (*sess
 }
 
 func (c *Client) openSession(ctx context.Context, p openParams) (*session, error) {
-	s := &session{client: c, id: p.sessionID, noTerminate: p.noTerminate}
+	s := &session{client: c, id: p.sessionID, detached: p.detached}
 	conn := &connector{
 		client:      c,
 		id:          s.id,
@@ -196,14 +195,14 @@ func (c *Client) openSession(ctx context.Context, p openParams) (*session, error
 		url:         p.streamURL,
 		token:       p.tokenValue,
 		resumeFirst: p.resumeFirst,
-		noResume:    p.noSSM,
+		detached:    p.detached,
 	}
 	interval := c.opts.SendInterval
 	if interval == 0 {
 		interval = -1 // zero is the default of datachannel
 	}
 	var verify func(context.Context) error
-	if !p.noSSM {
+	if !p.detached {
 		verify = conn.verify
 	}
 	var err error
@@ -222,7 +221,7 @@ func (c *Client) openSession(ctx context.Context, p openParams) (*session, error
 		} else {
 			openErr = fmt.Errorf("ssmsession: %w", err)
 		}
-		if !s.noTerminate {
+		if !s.detached {
 			return nil, errors.Join(openErr, s.terminate(ctx))
 		}
 		return nil, openErr
@@ -291,7 +290,7 @@ func (s *session) Close() error {
 			// The flush below must cover all input that is ever accepted.
 			s.ch.CloseInput()
 			s.discardOutput(ctx)
-			if !s.noTerminate && s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
+			if !s.detached && s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
 				_ = s.ch.SendFlag(ctx, message.TerminateSession)
 			}
 			flushCtx, cancel := context.WithTimeout(ctx, s.client.opts.CloseTimeout/2)
@@ -306,7 +305,7 @@ func (s *session) Close() error {
 			s.closeErr = fmt.Errorf("ssmsession: unacknowledged output: %w", s.closeErr)
 		}
 		// A session that was ended by the remote side needs no termination.
-		if !s.noTerminate && s.ch.Err() != io.EOF {
+		if !s.detached && s.ch.Err() != io.EOF {
 			s.closeErr = errors.Join(s.closeErr, s.terminate(ctx))
 		}
 		_ = s.ch.Close()
@@ -401,13 +400,12 @@ type connector struct {
 	id, clientID string
 	url, token   string
 	resumeFirst  bool
-	noResume     bool
+	detached     bool
 }
 
 func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Transport, error) {
-	if resume && c.noResume {
-		// MGS data-channel tokens are single-use; without ssm:ResumeSession
-		// a dropped session cannot be re-established.
+	if resume && c.detached {
+		// MGS tokens are single-use.
 		return nil, datachannel.Permanent(errors.New("cannot resume session without ssm:ResumeSession"))
 	}
 	if resume || c.resumeFirst {

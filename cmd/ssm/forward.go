@@ -30,8 +30,7 @@ func (s forwardSpec) remoteString() string {
 type forwardSpecsFlag []forwardSpec
 
 func (f *forwardSpecsFlag) String() string { return "" }
-
-func (f *forwardSpecsFlag) Type() string { return "[bind:]local:[host:]remote" }
+func (f *forwardSpecsFlag) Type() string   { return "[bind:]local:[host:]remote" }
 
 func (f *forwardSpecsFlag) Set(s string) error {
 	spec, err := parseForwardSpec(s)
@@ -43,9 +42,7 @@ func (f *forwardSpecsFlag) Set(s string) error {
 }
 
 func (a *app) runForward(ctx context.Context, opts *commonOpts, args []string) error {
-	fs := pflag.NewFlagSet("ssm forward", pflag.ContinueOnError)
-	fs.SortFlags = false
-	fs.SetOutput(a.stderr)
+	fs := newFlagSet("ssm forward", a.stderr)
 	var specs forwardSpecsFlag
 	var halfCloseTimeout time.Duration
 	fs.VarP(&specs, "local", "L", "port forward spec (repeatable)")
@@ -95,9 +92,8 @@ func (a *app) runForward(ctx context.Context, opts *commonOpts, args []string) e
 	}
 
 	type activeForward struct {
-		spec forwardSpec
-		fwd  *ssmsession.Forwarder
-		ln   net.Listener
+		fwd *ssmsession.Forwarder
+		ln  net.Listener
 	}
 	active := make([]activeForward, 0, len(specs))
 	closeAll := func() error {
@@ -135,7 +131,7 @@ func (a *app) runForward(ctx context.Context, opts *commonOpts, args []string) e
 			_ = closeAll()
 			return err
 		}
-		active = append(active, activeForward{spec: spec, fwd: fwd, ln: ln})
+		active = append(active, activeForward{fwd: fwd, ln: ln})
 		fmt.Fprintf(a.stderr, "listening on %s -> %s\n", ln.Addr(), spec.remoteString())
 	}
 
@@ -162,7 +158,6 @@ func (a *app) runForward(ctx context.Context, opts *commonOpts, args []string) e
 	return errors.Join(serveErr, closeAll())
 }
 
-// parseForwardArgs parses the two-argument form "<local> [host:]<port>".
 func parseForwardArgs(local, remote string) (forwardSpec, error) {
 	localAddr, err := normalizeLocalAddr(local)
 	if err != nil {
@@ -182,7 +177,6 @@ func parseForwardArgs(local, remote string) (forwardSpec, error) {
 	return forwardSpec{local: localAddr, remoteHost: host, remotePort: port}, nil
 }
 
-// parseForwardSpec parses "[bind_addr:]local_port:[remote_host:]remote_port".
 func parseForwardSpec(s string) (forwardSpec, error) {
 	parts, err := splitForwardSpec(s)
 	if err != nil {
@@ -211,14 +205,12 @@ func parseForwardSpec(s string) (forwardSpec, error) {
 		secondPort, err1 := parsePort(parts[1], true)
 		switch {
 		case err0 == nil && err1 != nil:
-			// local_port:remote_host:remote_port
 			return forwardSpec{
 				local:      net.JoinHostPort("127.0.0.1", strconv.Itoa(firstPort)),
 				remoteHost: parts[1],
 				remotePort: remotePort,
 			}, nil
 		case err0 != nil && err1 == nil:
-			// bind_addr:local_port:remote_port
 			return forwardSpec{
 				local:      net.JoinHostPort(parts[0], strconv.Itoa(secondPort)),
 				remotePort: remotePort,
@@ -259,8 +251,6 @@ func normalizeLocalAddr(local string) (string, error) {
 	return net.JoinHostPort(host, portStr), nil
 }
 
-// splitForwardSpec splits s on ':' outside of IPv6 bracketed literals,
-// stripping the enclosing brackets from bracketed fields.
 func splitForwardSpec(s string) ([]string, error) {
 	if s == "" {
 		return nil, errors.New("empty spec")

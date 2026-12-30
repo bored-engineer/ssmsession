@@ -19,7 +19,6 @@ const (
 	userAgentName = "ssmsession"
 )
 
-// moduleVersion returns the version of this module in the running program.
 var moduleVersion = sync.OnceValue(func() string {
 	info, _ := debug.ReadBuildInfo()
 	return versionFrom(info)
@@ -40,11 +39,6 @@ func userAgent() string {
 	return userAgentName + "/" + moduleVersion() + " (+" + repoURL + ")"
 }
 
-// These add the library to the user agent of API calls. They are passed to
-// every call, which includes those of clients provided by the caller.
-// We use a build middleware rather than middleware.AddUserAgentKeyValue because
-// the SDK's helper replaces URL punctuation (':', '/', '(', ')') with '-'.
-
 func ssmUserAgent(o *ssm.Options) {
 	o.APIOptions = append(o.APIOptions, addUserAgent)
 }
@@ -53,6 +47,8 @@ func kmsUserAgent(o *kms.Options) {
 	o.APIOptions = append(o.APIOptions, addUserAgent)
 }
 
+// addUserAgent uses a build middleware rather than middleware.AddUserAgentKeyValue
+// because the SDK helper replaces URL punctuation (':', '/', '(', ')') with '-'.
 func addUserAgent(stack *smithymw.Stack) error {
 	if err := middleware.AddRequestUserAgentMiddleware(stack); err != nil {
 		return err
