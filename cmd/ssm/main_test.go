@@ -139,6 +139,32 @@ func TestRunFlagValidation(t *testing.T) {
 	}
 }
 
+func TestExitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		goos string
+		want int
+	}{{0, "linux", 0}, {7, "linux", 7}, {-1, "linux", -1}, {3010, "linux", 3010}, {256, "linux", 1}, {256, "windows", 256}} {
+		if got := exitStatus(tc.code, tc.goos); got != tc.want {
+			t.Errorf("exitStatus(%d, %s) = %d, want %d", tc.code, tc.goos, got, tc.want)
+		}
+	}
+}
+
+func TestTrimSeparator(t *testing.T) {
+	for _, tc := range []struct{ args, want []string }{
+		{nil, nil},
+		{[]string{"i-1"}, []string{"i-1"}},
+		{[]string{"i-1", "--"}, []string{"i-1"}},
+		{[]string{"i-1", "--", "ls", "--", "x"}, []string{"i-1", "ls", "--", "x"}},
+		{[]string{"i-1", "ls", "--"}, []string{"i-1", "ls", "--"}},
+	} {
+		if got := trimSeparator(tc.args); !slices.Equal(got, tc.want) {
+			t.Errorf("trimSeparator(%q) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
 func TestJoinCommand(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -278,7 +304,7 @@ func TestExecEndToEnd(t *testing.T) {
 		"--param", "foo=baz",
 		"--fast",
 		"-v",
-		"i-0123456789abcdef0", "sh", "-c", "uname -a | wc",
+		"i-0123456789abcdef0", "--", "sh", "-c", "uname -a | wc",
 	})
 	var exit *ssmsession.ExitError
 	if !errors.As(err, &exit) || exit.Code != 7 {

@@ -84,6 +84,19 @@ func (e *escapeReader) filter(in []byte) {
 	}
 }
 
+// ctrlZReader restores the Ctrl-Z that package os reports as the end of the input
+// of a Windows console. There is no other cause for it in raw mode.
+type ctrlZReader struct{ r io.Reader }
+
+func (c ctrlZReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n == 0 && err == io.EOF && len(p) > 0 {
+		p[0] = 0x1a
+		return 1, nil
+	}
+	return n, err
+}
+
 func escapeHelp(w io.Writer, char byte) {
 	fmt.Fprintf(w, "\r\nSupported escapes, only recognized at the start of a line:\r\n"+
 		"  %[1]c.  disconnect\r\n"+

@@ -87,3 +87,16 @@ func TestEscapeDisconnects(t *testing.T) {
 		t.Errorf("Terminated = %v, want one session", srv.Terminated)
 	}
 }
+
+func TestCtrlZReader(t *testing.T) {
+	r := ctrlZReader{io.MultiReader(strings.NewReader("vi"))}
+	buf := make([]byte, 8)
+	for _, want := range []string{"vi", "\x1a"} {
+		if n, err := r.Read(buf); err != nil || string(buf[:n]) != want {
+			t.Errorf("Read = %q, %v, want %q", buf[:n], err, want)
+		}
+	}
+	if n, err := r.Read(nil); n != 0 {
+		t.Errorf("Read into nothing = %d, %v", n, err)
+	}
+}

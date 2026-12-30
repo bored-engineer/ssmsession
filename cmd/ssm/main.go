@@ -8,7 +8,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,11 +28,20 @@ func main() {
 	a := &app{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
 	err := a.run(ctx, os.Args[1:])
 	if exit := (*ssmsession.ExitError)(nil); errors.As(err, &exit) {
-		os.Exit(exit.Code)
+		os.Exit(exitStatus(exit.Code, runtime.GOOS))
 	} else if err != nil {
 		fmt.Fprintln(os.Stderr, "ssm:", err)
 		os.Exit(1)
 	}
+}
+
+// exitStatus avoids reporting success for codes of Windows commands of which
+// other systems only keep the lowest 8 bits, all of them zero.
+func exitStatus(code int, goos string) int {
+	if goos != "windows" && code != 0 && code&0xff == 0 {
+		return 1
+	}
+	return code
 }
 
 type app struct {
@@ -127,7 +138,7 @@ func (a *app) client(ctx context.Context, opts *commonOpts) (*ssmsession.Client,
 	if a.newClient != nil {
 		return a.newClient(ctx, opts)
 	}
-	var cfgOpts []func(*config.LoadOptions) error
+	cfgOpts := []func(*config.LoadOptions) error{config.WithAssumeRoleCredentialOptions(a.assumeRoleOptions(ctx))}
 	if opts.profile != "" {
 		cfgOpts = append(cfgOpts, config.WithSharedConfigProfile(opts.profile))
 	}
@@ -248,7 +259,7 @@ func (a *app) runShell(ctx context.Context, opts *commonOpts, args []string) err
 		}
 		return err
 	}
-	pos := fs.Args()
+	pos := trimSeparator(fs.Args())
 	if len(pos) < 1 {
 		fs.Usage()
 		return errors.New("missing target")
@@ -293,8 +304,11 @@ func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, 
 	defer cancel()
 	local := *a
 	if isTTY {
+		if runtime.GOOS == "windows" {
+			local.stdin = ctrlZReader{a.stdin}
+		}
 		if escape != 0 {
-			local.stdin = &escapeReader{r: a.stdin, char: escape, help: func() { escapeHelp(a.stderr, escape) }}
+			local.stdin = &escapeReader{r: local.stdin, char: escape, help: func() { escapeHelp(a.stderr, escape) }}
 		}
 		state, err := term.MakeRaw(fd)
 		if err != nil {
@@ -345,7 +359,7 @@ func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) erro
 		}
 		return err
 	}
-	pos := fs.Args()
+	pos := trimSeparator(fs.Args())
 	if len(pos) < 2 {
 		fs.Usage()
 		return errors.New("usage: ssm exec [flags] <target> <command...>")
@@ -455,6 +469,15 @@ func (a *app) pipe(ctx context.Context, rw io.ReadWriteCloser, inputEnded func()
 		err = nil
 	}
 	return errors.Join(err, rw.Close())
+}
+
+// trimSeparator removes a "--" between the target and the command. Parsing stops
+// at the target, so it would otherwise be a part of the command.
+func trimSeparator(args []string) []string {
+	if len(args) > 1 && args[1] == "--" {
+		return slices.Delete(slices.Clone(args), 1, 2)
+	}
+	return args
 }
 
 // joinCommand undoes the shell-like splitting that agents on Linux and macOS
