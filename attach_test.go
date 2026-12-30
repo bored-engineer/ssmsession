@@ -2,6 +2,7 @@ package ssmsession_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	"github.com/aws/smithy-go"
 	"github.com/bored-engineer/ssmsession"
 	"github.com/bored-engineer/ssmsession/internal/fakessm"
 	"github.com/bored-engineer/ssmsession/internal/message"
@@ -325,5 +327,79 @@ func TestAttachDetachedDropFailsImmediately(t *testing.T) {
 	_ = sh.Close()
 	if srv.Resumed != 0 || len(srv.Terminated) != 0 {
 		t.Fatalf("Resumed=%d Terminated=%v, want none", srv.Resumed, srv.Terminated)
+	}
+}
+
+// startOutOfBand starts a session that echoes its input.
+func startOutOfBand(t *testing.T) (*fakessm.Server, *ssm.StartSessionOutput) {
+	t.Helper()
+	srv := fakessm.New()
+	t.Cleanup(srv.Close)
+	srv.Handler = fakessm.Echo
+	out, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("i-attach")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, out
+}
+
+func TestAttachResumeDeniedFailsImmediately(t *testing.T) {
+	t.Parallel()
+	srv, started := startOutOfBand(t)
+	srv.ResumeErr = &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized"}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err := attachTestClient(srv).AttachShell(ctx, &ssmsession.AttachInput{SessionID: aws.ToString(started.SessionId)})
+	if err == nil || !strings.Contains(err.Error(), "AccessDeniedException") {
+		t.Fatalf("AttachShell = %v, want the API error", err)
+	}
+	if srv.Resumed != 1 {
+		t.Fatalf("Resumed = %d, want 1", srv.Resumed)
+	}
+}
+
+func TestAttachWithoutCredentialsIsUnsigned(t *testing.T) {
+	t.Parallel()
+	srv, started := startOutOfBand(t)
+	client := ssmsession.New(aws.Config{
+		Region: "us-east-1",
+		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			return aws.Credentials{}, errors.New("no credentials found")
+		}),
+	}, func(o *ssmsession.Options) { o.SSM = srv })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sh, err := client.AttachShell(ctx, &ssmsession.AttachInput{
+		StreamURL:  aws.ToString(started.StreamUrl),
+		TokenValue: aws.ToString(started.TokenValue),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Close(); err != nil {
+		t.Error(err)
+	}
+	defer srv.Lock()()
+	if len(srv.Headers) != 1 || srv.Headers[0].Get("Authorization") != "" {
+		t.Errorf("headers = %v, want one unsigned request", srv.Headers)
+	}
+}
+
+func TestAttachUnknownSessionIDIsDetached(t *testing.T) {
+	t.Parallel()
+	srv, started := startOutOfBand(t)
+	sh, err := attachTestClient(srv).AttachShell(t.Context(), &ssmsession.AttachInput{
+		StreamURL:  strings.Replace(aws.ToString(started.StreamUrl), "/v1/data-channel/", "/other/", 1),
+		TokenValue: aws.ToString(started.TokenValue),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Close(); err != nil {
+		t.Error(err)
+	}
+	defer srv.Lock()()
+	if len(srv.Terminated) != 0 {
+		t.Errorf("Terminated = %q, want none", srv.Terminated)
 	}
 }

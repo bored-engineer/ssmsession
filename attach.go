@@ -19,7 +19,9 @@ import (
 // CloudShell, ecs:ExecuteCommand, or an external ssm:StartSession call).
 type AttachInput struct {
 	// SessionID identifies the session. Required if StreamURL or TokenValue is
-	// empty; otherwise inferred from StreamURL when omitted.
+	// empty; otherwise inferred from StreamURL when omitted. No other client may
+	// have connected to the session before: the agent numbers messages from the
+	// start of a session, so another client can't take over.
 	SessionID string
 	// StreamURL and TokenValue are the data channel endpoint and token. If
 	// either is empty, they are fetched with ssm:ResumeSession.
@@ -33,8 +35,8 @@ type AttachInput struct {
 	// HalfCloseTimeout configures [Forwarder.Serve] for [Client.AttachForward].
 	HalfCloseTimeout time.Duration
 	// Detach disables ssm:ResumeSession and ssm:TerminateSession calls. It is
-	// implied when StreamURL is presigned (X-Amz-Signature) or when the client
-	// has no AWS credentials.
+	// implied when StreamURL is presigned (X-Amz-Signature), when the client has
+	// no AWS credentials, or when the session ID is unknown.
 	Detach bool
 }
 
@@ -133,7 +135,8 @@ func (c *Client) attachPort(ctx context.Context, in *AttachInput, want string) (
 
 func (c *Client) attach(ctx context.Context, in *AttachInput, want ...message.SessionType) (*session, error) {
 	hasStream := in.StreamURL != "" && in.TokenValue != ""
-	detached := in.Detach || isPresignedURL(in.StreamURL) || !c.hasSSM()
+	id := cmp.Or(in.SessionID, sessionIDFromStreamURL(in.StreamURL))
+	detached := in.Detach || isPresignedURL(in.StreamURL) || !c.hasSSM() || id == ""
 
 	if !hasStream {
 		if in.SessionID == "" {
@@ -145,12 +148,14 @@ func (c *Client) attach(ctx context.Context, in *AttachInput, want ...message.Se
 	}
 
 	s, err := c.openSession(ctx, openParams{
-		sessionID:   cmp.Or(in.SessionID, sessionIDFromStreamURL(in.StreamURL)),
+		sessionID:   id,
 		target:      in.Target,
 		streamURL:   in.StreamURL,
 		tokenValue:  in.TokenValue,
 		resumeFirst: !hasStream,
 		detached:    detached,
+
+		allowUnsigned: hasStream,
 	})
 	if err != nil {
 		return nil, err

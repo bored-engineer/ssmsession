@@ -169,6 +169,8 @@ type openParams struct {
 	tokenValue  string
 	resumeFirst bool
 	detached    bool
+	// allowUnsigned connects without a signature if there are no credentials.
+	allowUnsigned bool
 }
 
 // startAny starts a session and waits for the agent to accept it. ctx only
@@ -196,6 +198,8 @@ func (c *Client) openSession(ctx context.Context, p openParams) (*session, error
 		token:       p.tokenValue,
 		resumeFirst: p.resumeFirst,
 		detached:    p.detached,
+
+		allowUnsigned: p.allowUnsigned,
 	}
 	interval := c.opts.SendInterval
 	if interval == 0 {
@@ -401,6 +405,8 @@ type connector struct {
 	url, token   string
 	resumeFirst  bool
 	detached     bool
+
+	allowUnsigned bool // only applies to the initial URL and token
 }
 
 func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Transport, error) {
@@ -410,7 +416,11 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 	}
 	if resume || c.resumeFirst {
 		out, err := c.resume(ctx)
-		if err != nil {
+		if apiErr := smithy.APIError(nil); !resume && errors.As(err, &apiErr) {
+			// There is no session to preserve yet, and the SDK has already
+			// retried errors that may be temporary.
+			return nil, datachannel.Permanent(err)
+		} else if err != nil {
 			return nil, err
 		}
 		c.resumeFirst = false
@@ -426,8 +436,22 @@ func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Trans
 	}
 	if !isAnonymous(c.client.creds) {
 		cfg.Sign = c.client.sign
+		if c.allowUnsigned && !resume {
+			cfg.Sign = c.signIfPossible
+		}
 	}
 	return datachannel.DialWebsocket(ctx, cfg)
+}
+
+// signIfPossible leaves the request unsigned if there are no credentials, like
+// the official plugin. The token is what grants access to the session.
+func (c *connector) signIfPossible(ctx context.Context, req *http.Request) error {
+	err := c.client.sign(ctx, req)
+	if err != nil && ctx.Err() == nil {
+		c.client.opts.Logger.Warn("connecting without a signature", "session_id", c.id, "error", err)
+		return nil
+	}
+	return err
 }
 
 func isAnonymous(p aws.CredentialsProvider) bool {
