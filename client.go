@@ -294,7 +294,9 @@ func (s *session) Close() error {
 			// The flush below must cover all input that is ever accepted.
 			s.ch.CloseInput()
 			s.discardOutput(ctx)
-			if !s.detached && s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
+			// This needs no API access, so it is also how detached sessions end.
+			// The agent would otherwise stay connected to the destination.
+			if s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
 				_ = s.ch.SendFlag(ctx, message.TerminateSession)
 			}
 			flushCtx, cancel := context.WithTimeout(ctx, s.client.opts.CloseTimeout/2)

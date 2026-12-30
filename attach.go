@@ -36,7 +36,8 @@ type AttachInput struct {
 	HalfCloseTimeout time.Duration
 	// Detach disables ssm:ResumeSession and ssm:TerminateSession calls. It is
 	// implied when StreamURL is presigned (X-Amz-Signature), when the client has
-	// no AWS credentials, or when the session ID is unknown.
+	// no AWS credentials, or when the session ID is unknown. Closing a Port
+	// session still asks the agent to end it, but shells are left running.
 	Detach bool
 }
 

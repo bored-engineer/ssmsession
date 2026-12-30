@@ -403,3 +403,51 @@ func TestAttachUnknownSessionIDIsDetached(t *testing.T) {
 		t.Errorf("Terminated = %q, want none", srv.Terminated)
 	}
 }
+
+func TestAttachDetachedSSHCloseDisconnects(t *testing.T) {
+	t.Parallel()
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	disconnected := make(chan struct{})
+	go func() {
+		defer close(disconnected)
+		conn, err := backend.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.SessionType = message.Port
+	srv.Properties = map[string]string{"portNumber": "22"}
+	srv.Handler = fakessm.Basic(backend.Addr().String(), true)
+	started, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("i-ssh")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := attachTestClient(srv).AttachSSH(t.Context(), &ssmsession.AttachInput{
+		StreamURL:  aws.ToString(started.StreamUrl),
+		TokenValue: aws.ToString(started.TokenValue),
+		Detach:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Error(err)
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(5 * time.Second):
+		t.Error("the agent is still connected to the destination")
+	}
+	defer srv.Lock()()
+	if len(srv.Terminated) != 0 {
+		t.Errorf("Terminated = %v, want no API calls", srv.Terminated)
+	}
+}
