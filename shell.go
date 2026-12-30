@@ -88,7 +88,8 @@ func (s *Shell) Read(p []byte) (int, error) {
 	return n, s.closeError(err)
 }
 
-// Write sends terminal input.
+// Write sends terminal input. It fails with an error matching [net.ErrClosed]
+// once Close was called, which delivers the input accepted before.
 func (s *Shell) Write(p []byte) (int, error) {
 	n, err := s.ch.Write(p)
 	return n, s.sendError(err)

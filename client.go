@@ -225,6 +225,8 @@ func (s *session) Close() error {
 		defer cancel()
 		if s.ch.Err() == nil {
 			s.closing.Store(true)
+			// The flush below must cover all input that is ever accepted.
+			s.ch.CloseInput()
 			s.discardOutput(ctx)
 			if s.ch.Handshake().SessionType == message.Port && s.agentNewerThan(versionTerminateFlag) {
 				_ = s.ch.SendFlag(ctx, message.TerminateSession)

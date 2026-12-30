@@ -129,7 +129,7 @@ type pending struct {
 	id       uuid.UUID
 	typ      message.PayloadType
 	frame    []byte
-	first    time.Time // first transmission on the current transport
+	first    time.Time // first transmission on the current transport, zero before it
 	last     time.Time // latest transmission
 	attempts int
 }
@@ -156,6 +156,7 @@ type Channel struct {
 	mu        sync.Mutex
 	transport Transport // nil while disconnected
 	nextSeq   int64
+	noInput   bool       // CloseInput was called
 	unacked   []*pending // ordered by seq
 	acked     chan struct{}
 	cipher    *sessionCipher
@@ -299,6 +300,15 @@ func (c *Channel) Write(p []byte) (n int, err error) {
 	return n, nil
 }
 
+// CloseInput makes further sends of [message.Output] and [message.Size]
+// payloads fail with [ErrClosed]. Payloads that were already queued are still
+// delivered, so a later [Channel.Flush] covers everything that was accepted.
+func (c *Channel) CloseInput() {
+	c.mu.Lock()
+	c.noInput = true
+	c.mu.Unlock()
+}
+
 // SendFlag sends a [message.Flag] payload.
 func (c *Channel) SendFlag(ctx context.Context, flag message.FlagValue) error {
 	b, err := flag.MarshalBinary()
@@ -335,6 +345,13 @@ func (c *Channel) Send(ctx context.Context, typ message.PayloadType, data []byte
 	}
 
 	c.mu.Lock()
+	// Checked together with queueing the message, so that none is added after
+	// CloseInput returned.
+	if c.noInput && (typ == message.Output || typ == message.Size) {
+		c.mu.Unlock()
+		c.unlockSend()
+		return ErrClosed
+	}
 	if c.cipher != nil && typ == message.Output {
 		data = c.cipher.seal(data)
 	}
@@ -506,11 +523,13 @@ func (c *Channel) run() {
 		retryCancel()
 		if err == nil {
 			connected := time.Now()
-			var received bool
-			received, err = c.serve(t, resume)
+			// Frames that don't advance the session, such as duplicates, are
+			// also sent by gateways that keep dropping the connection.
+			activity := c.activity.Load()
+			err = c.serve(t, resume)
 			resume = true
 			_ = t.Close()
-			if received || time.Since(connected) > healthyAfter {
+			if c.activity.Load() != activity || time.Since(connected) > healthyAfter {
 				attempt, downSince = 1, time.Now()
 			}
 		}
@@ -526,13 +545,16 @@ func (c *Channel) run() {
 }
 
 // serve reads from t until it fails or the channel is done.
-func (c *Channel) serve(t Transport, resumed bool) (received bool, err error) {
+func (c *Channel) serve(t Transport, resumed bool) error {
 	// Hold sendMu until replay finishes so new sends cannot overtake it.
 	if err := c.lockSend(c.ctx); err != nil {
-		return false, err
+		return err
 	}
 	c.mu.Lock()
 	c.transport = t
+	for _, p := range c.unacked {
+		p.first = time.Time{} // until it is replayed
+	}
 	missed := slices.Clone(c.unacked)
 	c.mu.Unlock()
 
@@ -551,6 +573,7 @@ func (c *Channel) serve(t Transport, resumed bool) (received bool, err error) {
 		c.unlockSend()
 		c.resendLoop(ctx, t)
 	})
+	wg.Go(func() { c.expireLoop(ctx) })
 	wg.Go(func() { c.pingLoop(ctx, t) })
 	if resumed && c.cfg.Verify != nil {
 		activity := c.activity.Load()
@@ -580,19 +603,18 @@ func (c *Channel) serve(t Transport, resumed bool) (received bool, err error) {
 	for {
 		b, err := t.Read(ctx)
 		if err != nil {
-			return received, err
+			return err
 		}
 		var m message.Message
 		if err := m.UnmarshalBinary(b); err != nil {
 			c.cfg.Logger.Warn("dropping malformed message", "error", err)
 			continue
 		}
-		received = true
 		if err := c.handle(&m); err != nil {
 			c.finish(err, "")
 		}
 		if err := c.Err(); err != nil {
-			return received, err
+			return err
 		}
 	}
 }
@@ -701,6 +723,29 @@ func (c *Channel) resendLoop(ctx context.Context, t Transport) {
 	}
 }
 
+// expireLoop ends the channel once a message was not acknowledged in time. It
+// is separate from sending, which may be waiting for its turn.
+func (c *Channel) expireLoop(ctx context.Context) {
+	ticker := time.NewTicker(resendTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		c.mu.Lock()
+		// Messages are sent in order, so the oldest one expires first.
+		expired := !c.blocked.Load() && len(c.unacked) > 0 && !c.unacked[0].first.IsZero() &&
+			time.Since(c.unacked[0].first) > c.cfg.ResendTimeout
+		c.mu.Unlock()
+		if expired {
+			c.finish(ErrUnacknowledged, "")
+			return
+		}
+	}
+}
+
 // retryDue is called with mu held.
 func (c *Channel) retryDue() bool {
 	return !c.blocked.Load() && len(c.unacked) > 0 && time.Since(c.unacked[0].last) >= c.rto.timeout
@@ -717,13 +762,7 @@ func (c *Channel) resend(ctx context.Context, t Transport) {
 		return
 	}
 	p := c.unacked[0]
-	now := time.Now()
-	if now.Sub(p.first) > c.cfg.ResendTimeout {
-		c.mu.Unlock()
-		c.finish(ErrUnacknowledged, "")
-		return
-	}
-	p.last = now
+	p.last = time.Now()
 	p.attempts++
 	c.rto.backoff()
 	c.mu.Unlock()
@@ -933,7 +972,9 @@ func (c *Channel) process(m *message.Message) error {
 	// their timeouts before the acknowledgements are read.
 	c.mu.Lock()
 	for _, p := range c.unacked {
-		p.first = time.Now()
+		if !p.first.IsZero() {
+			p.first = time.Now()
+		}
 	}
 	c.mu.Unlock()
 	c.activity.Add(1)

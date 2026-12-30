@@ -96,8 +96,9 @@ Windows and macOS nodes outside of EC2.
   sends nothing for 5 seconds. Agents up to 3.0.196.0 disconnect it immediately.
 - Forwarded connections share the flow control of their session. If one is not read from, the others stall once about
   4 MB of its data are waiting.
-- The agent does not say which connection it failed to establish, so `ErrConnectionRefused` may be attributed to
-  another connection opened at the same time.
+- The agent does not say which connection it failed to establish, only that the next one it closes is likely to be it.
+  `ErrConnectionRefused` may be attributed to another connection that never received data, if the destination closes that
+  one at the same moment.
 - Agents up to 3.0.196.0 support one forwarded connection at a time. After an initial session to check the
   protocol, each `Dial` starts a fresh SSM session so delayed output cannot reach the next connection.
   `Forwarder.ID()` identifies the initial session. Newer agents multiplex connections over one session.

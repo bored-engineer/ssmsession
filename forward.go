@@ -2,6 +2,7 @@ package ssmsession
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -368,19 +369,18 @@ func (f *Forwarder) Close() error {
 
 // muxForwarder carries many connections with the smux protocol.
 type muxForwarder struct {
-	s       *session
-	addr    Addr
-	mux     *smux.Session
-	conn    *muxTransport
-	closed  atomic.Bool
-	refused atomic.Int64 // number of ConnectToPortError flags
+	s      *session
+	addr   Addr
+	mux    *smux.Session
+	conn   *muxTransport
+	closed atomic.Bool
 
 	mu       sync.Mutex
 	conns    map[*muxConn]struct{}
 	writeErr error // first failure delivering accepted writes
+	broken   error // why smux failed while the session was open, set before done is closed
 
-	done    chan struct{} // closed once no more connections can be opened
-	failErr error         // set if that is not because the session ended, valid once done is closed
+	done chan struct{} // closed once no more connections can be opened
 }
 
 func muxConfig(agentVersion string, reconnectTimeout time.Duration) *smux.Config {
@@ -396,11 +396,7 @@ func muxConfig(agentVersion string, reconnectTimeout time.Duration) *smux.Config
 func newMuxForwarder(s *session, addr Addr) (*muxForwarder, error) {
 	f := &muxForwarder{s: s, addr: addr, conns: make(map[*muxConn]struct{}), done: make(chan struct{})}
 	var err error
-	f.conn = &muxTransport{s: s, writing: make(chan struct{}, 1), closed: make(chan struct{}), r: payloadReader{s: s, onFlag: func(flag message.FlagValue) {
-		if flag == message.ConnectToPortError {
-			f.refused.Add(1)
-		}
-	}}}
+	f.conn = newMuxTransport(s)
 	f.mux, err = smux.Client(f.conn, muxConfig(s.Handshake().AgentVersion, s.client.opts.ReconnectTimeout))
 	if err != nil {
 		return nil, err
@@ -431,16 +427,35 @@ func (f *muxForwarder) monitor() {
 		if f.closed.Load() {
 			<-f.s.Done() // the session is about to be closed too
 		} else if f.s.Err() == nil {
-			f.failErr = f.brokenError(err)
+			f.fail(f.brokenError(err))
 		}
 	}
+}
+
+// fail makes all connections unusable, except for reading what they already
+// received. smux itself would keep sending if only receiving has failed.
+func (f *muxForwarder) fail(err error) {
+	f.mu.Lock()
+	f.broken = err // no connection is added after this
+	conns := slices.Collect(maps.Keys(f.conns))
+	f.mu.Unlock()
+	for _, c := range conns {
+		_ = c.input.Close()
+	}
+	_ = f.mux.Close()
+}
+
+func (f *muxForwarder) brokenCause() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.broken
 }
 
 // failure returns why smux failed while the session is still open, if it did.
 func (f *muxForwarder) failure() error {
 	select {
 	case <-f.done:
-		return f.failErr
+		return f.brokenCause()
 	default:
 		return nil
 	}
@@ -465,8 +480,7 @@ func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
 	// OpenStream blocks while the session is stalled and has no context.
 	opened := make(chan result, 1)
 	go func() {
-		refused := f.refused.Load()
-		stream, err := f.mux.OpenStream()
+		stream, state, err := f.conn.open(f.mux)
 		if err != nil {
 			opened <- result{err: err}
 			return
@@ -477,7 +491,12 @@ func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
 			opened <- result{err: net.ErrClosed}
 			return // closing the mux releases the stream
 		}
-		conn := newMuxConn(f, stream, refused)
+		if err := f.broken; err != nil {
+			f.mu.Unlock()
+			opened <- result{err: err}
+			return
+		}
+		conn := newMuxConn(f, stream, state)
 		f.conns[conn] = struct{}{}
 		f.mu.Unlock()
 		opened <- result{conn: conn}
@@ -501,10 +520,7 @@ func (f *muxForwarder) dial(ctx context.Context) (net.Conn, error) {
 func (f *muxForwarder) close() error {
 	f.mu.Lock()
 	f.closed.Store(true)
-	conns := make([]*muxConn, 0, len(f.conns))
-	for c := range f.conns {
-		conns = append(conns, c)
-	}
+	conns := slices.Collect(maps.Keys(f.conns))
 	f.mu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
@@ -529,7 +545,28 @@ func (f *muxForwarder) close() error {
 	return f.writeErr
 }
 
-// muxTransport adapts a session to the byte stream used by smux.
+// The header of smux frames: version, command, length and stream ID.
+const (
+	muxHeaderSize = 8
+	muxSYN        = 0
+	muxFIN        = 1
+	muxPSH        = 2
+)
+
+// muxStream is what muxTransport knows about a stream. It is guarded by
+// muxTransport.mu.
+type muxStream struct {
+	opened    bool // smux accepts frames for it
+	received  bool // it received data, so the agent has connected
+	remoteFIN bool
+	localFIN  bool
+	refused   bool
+}
+
+// muxTransport adapts a session to the byte stream used by smux. It follows the
+// frames in both directions for two reasons: smux drops frames of a stream that
+// arrive before OpenStream returns, and the agent reports failed connections
+// outside of the stream.
 type muxTransport struct {
 	s *session
 	r payloadReader
@@ -537,11 +574,149 @@ type muxTransport struct {
 	writing chan struct{} // held by Write
 	closed  chan struct{}
 	once    sync.Once
+
+	mu      sync.Mutex
+	changed sync.Cond // for opening, muxStream.opened and closed
+	opening int       // calls of OpenStream in progress
+	streams map[uint32]*muxStream
+	refused int // ConnectToPortError flags without a stream so far
+
+	// Owned by Read.
+	header  []byte // incomplete header
+	payload int    // remaining bytes of the current frame
 }
 
-func (t *muxTransport) Read(p []byte) (int, error) { return t.r.Read(p) }
+func newMuxTransport(s *session) *muxTransport {
+	t := &muxTransport{
+		s:       s,
+		writing: make(chan struct{}, 1),
+		closed:  make(chan struct{}),
+		streams: make(map[uint32]*muxStream),
+	}
+	t.changed.L = &t.mu
+	t.r = payloadReader{s: s, onFlag: func(flag message.FlagValue) {
+		if flag == message.ConnectToPortError {
+			t.mu.Lock()
+			t.refused++
+			t.mu.Unlock()
+		}
+	}}
+	return t
+}
 
-// Write replaces io.EOF, which smux uses for streams closed by the remote side.
+// open opens a stream of mux, which must use t.
+func (t *muxTransport) open(mux *smux.Session) (*smux.Stream, *muxStream, error) {
+	t.mu.Lock()
+	t.opening++
+	t.mu.Unlock()
+	stream, err := mux.OpenStream()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	defer t.changed.Broadcast()
+	t.opening--
+	if err != nil {
+		return nil, nil, err
+	}
+	state := t.streams[stream.ID()] // added by Write
+	state.opened = true
+	return stream, state, nil
+}
+
+func (t *muxTransport) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	for b := p[:n]; len(b) > 0; {
+		if t.payload > 0 {
+			skip := min(t.payload, len(b))
+			t.payload -= skip
+			b = b[skip:]
+			continue
+		}
+		take := min(muxHeaderSize-len(t.header), len(b))
+		t.header = append(t.header, b[:take]...)
+		b = b[take:]
+		if len(t.header) == muxHeaderSize {
+			t.payload = int(binary.LittleEndian.Uint16(t.header[2:]))
+			t.receiving(t.header[1], binary.LittleEndian.Uint32(t.header[4:]))
+			t.header = t.header[:0]
+		}
+	}
+	return n, err
+}
+
+// receiving is called before smux sees a frame.
+func (t *muxTransport) receiving(cmd byte, id uint32) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.streams[id]
+	if st == nil {
+		return
+	}
+	// The agent already has the SYN, so writing it does not depend on reading
+	// and OpenStream is about to return. If it timed out before the SYN was
+	// sent, nothing uses the stream and smux may drop the frame.
+	for !st.opened && t.opening > 0 && !t.isClosed() {
+		t.changed.Wait()
+	}
+	switch cmd {
+	case muxPSH:
+		st.received = true
+	case muxFIN:
+		if st.remoteFIN {
+			return
+		}
+		st.remoteFIN = true
+		// The flag doesn't identify its stream, but the agent sends exactly one
+		// just before closing a stream that it never sent data on.
+		if t.refused > 0 && !st.received {
+			t.refused--
+			st.refused = true
+		}
+		t.forget(id, st)
+	}
+}
+
+// sending is called before a frame is sent.
+func (t *muxTransport) sending(cmd byte, id uint32) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch cmd {
+	case muxSYN:
+		t.streams[id] = &muxStream{}
+	case muxFIN:
+		if st := t.streams[id]; st != nil {
+			st.localFIN = true
+			t.forget(id, st)
+		}
+	}
+}
+
+// forget is called with mu held. A stream closed by the client is kept until
+// the agent closes it too, as it may still turn out to be refused.
+func (t *muxTransport) forget(id uint32, st *muxStream) {
+	if st.localFIN && st.remoteFIN {
+		delete(t.streams, id)
+	}
+}
+
+// ended reports whether the agent closed the stream, and if that was because
+// it could not connect.
+func (t *muxTransport) ended(st *muxStream) (ended, refused bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return st.remoteFIN, st.refused
+}
+
+func (t *muxTransport) isClosed() bool {
+	select {
+	case <-t.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Write sends a single frame, as smux never splits or combines them. It
+// replaces io.EOF, which smux uses for streams closed by the remote side.
 func (t *muxTransport) Write(p []byte) (int, error) {
 	select {
 	case t.writing <- struct{}{}:
@@ -549,10 +724,11 @@ func (t *muxTransport) Write(p []byte) (int, error) {
 	case <-t.closed:
 		return 0, io.ErrClosedPipe
 	}
-	select {
-	case <-t.closed:
+	if t.isClosed() {
 		return 0, io.ErrClosedPipe
-	default:
+	}
+	if len(p) >= muxHeaderSize {
+		t.sending(p[1], binary.LittleEndian.Uint32(p[4:]))
 	}
 	n, err := t.s.ch.Write(p)
 	if err == io.EOF {
@@ -564,7 +740,12 @@ func (t *muxTransport) Write(p []byte) (int, error) {
 // Close prevents further writes. It is called by smux and doesn't wait for a
 // current Write, which may be blocked for long.
 func (t *muxTransport) Close() error {
-	t.once.Do(func() { close(t.closed) })
+	t.once.Do(func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		close(t.closed)
+		t.changed.Broadcast()
+	})
 	return nil
 }
 
@@ -580,10 +761,10 @@ func (t *muxTransport) wait(ctx context.Context) {
 type muxConn struct {
 	*smux.Stream
 	f            *muxForwarder
-	refused      int64
-	read         atomic.Bool
+	state        *muxStream
 	closed       atomic.Bool
 	writer       net.Conn
+	input        net.Conn // the other end of writer
 	closing      chan struct{}
 	readMu       sync.Mutex
 	readDeadline time.Time // guarded by mu
@@ -592,14 +773,16 @@ type muxConn struct {
 	writeErr     error
 }
 
-func newMuxConn(f *muxForwarder, stream *smux.Stream, refused int64) *muxConn {
+func newMuxConn(f *muxForwarder, stream *smux.Stream, state *muxStream) *muxConn {
 	writer, input := net.Pipe()
-	c := &muxConn{Stream: stream, f: f, refused: refused, writer: writer, closing: make(chan struct{}), sent: make(chan struct{})}
+	c := &muxConn{Stream: stream, f: f, state: state, writer: writer, input: input, closing: make(chan struct{}), sent: make(chan struct{})}
 	go func() {
 		// The pipe owns the write deadlines, including changes during a Write.
 		// io.Copy owns its buffer, so a timed-out caller may reuse its input.
-		_, err := io.Copy(onlyWriter{stream}, input)
-		err = c.streamWriteError(err)
+		w := &errWriter{w: stream}
+		_, _ = io.Copy(w, input)
+		// Errors of input only mean that it was closed, nothing was lost.
+		err := c.streamWriteError(w.err)
 		c.mu.Lock()
 		c.writeErr = err
 		c.mu.Unlock()
@@ -639,15 +822,12 @@ func (c *muxConn) Read(p []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	}
 	n, err := c.Stream.Read(p)
-	if n > 0 {
-		c.read.Store(true)
-	}
 	return n, c.readError(err)
 }
 
-// readError improves upon a bare EOF. The flag doesn't identify the stream it
-// is about, but the agent sends it just before closing the stream.
+// readError improves upon a bare EOF.
 func (c *muxConn) readError(err error) error {
+	ended, refused := c.f.conn.ended(c.state)
 	switch {
 	case err == nil:
 		return nil
@@ -655,19 +835,45 @@ func (c *muxConn) readError(err error) error {
 		return net.ErrClosed
 	case err == smux.ErrTimeout:
 		return os.ErrDeadlineExceeded
-	case err == smux.ErrInvalidProtocol:
+	case err == smux.ErrInvalidProtocol && !ended:
 		return c.f.brokenError(err)
+	case err == smux.ErrInvalidProtocol:
+		err = io.EOF // the output was complete before smux failed
 	case err != io.EOF && err != io.ErrClosedPipe:
 		return err
 	case c.f.s.Err() != nil:
 		return c.f.s.closedError()
-	case c.f.mux.IsClosed():
+	case !ended && c.f.mux.IsClosed():
 		// Output may be missing, so this must not look like the end of it.
-		return c.f.brokenError(io.ErrClosedPipe)
-	case !c.read.Load() && c.f.refused.Load() != c.refused:
+		return c.brokenError(io.ErrClosedPipe)
+	}
+	if refused {
 		return ErrConnectionRefused
 	}
+	if ended {
+		return io.EOF
+	}
 	return err
+}
+
+// brokenError prefers the recorded failure of smux, which closes it.
+func (c *muxConn) brokenError(err error) error {
+	if cause := c.f.brokenCause(); cause != nil {
+		return cause
+	}
+	return c.f.brokenError(err)
+}
+
+// errWriter records the error of w.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (w *errWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	w.err = err
+	return n, err
 }
 
 // streamWriteError describes errors of writing to the stream.
@@ -682,7 +888,7 @@ func (c *muxConn) streamWriteError(err error) error {
 	case c.f.s.Err() != nil:
 		return c.f.s.closedError()
 	}
-	return c.f.brokenError(err)
+	return c.brokenError(err)
 }
 
 func (c *muxConn) Write(p []byte) (int, error) {
@@ -691,10 +897,14 @@ func (c *muxConn) Write(p []byte) (int, error) {
 		err = net.ErrClosed
 	} else if err == io.ErrClosedPipe {
 		c.mu.Lock()
-		if c.writeErr != nil {
-			err = c.writeErr
-		}
+		cause := c.writeErr
 		c.mu.Unlock()
+		if cause == nil {
+			cause = c.f.brokenCause()
+		}
+		if cause != nil {
+			err = cause
+		}
 	}
 	return n, err
 }
