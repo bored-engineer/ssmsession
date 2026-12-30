@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -321,5 +322,55 @@ func TestAttachValidation(t *testing.T) {
 		Rows:       24,
 	}); err == nil {
 		t.Error("expected error for invalid terminal size")
+	}
+}
+
+func TestAttachDetachedDropFailsImmediately(t *testing.T) {
+	dropped := make(chan struct{})
+	srv := fakessm.New()
+	defer srv.Close()
+	srv.Handler = func(ctx context.Context, a *fakessm.Agent) string {
+		a.Send(message.Output, []byte("ok"))
+		<-dropped
+		a.Disconnect()
+		<-ctx.Done()
+		return ""
+	}
+
+	started, err := srv.StartSession(t.Context(), &ssm.StartSessionInput{Target: aws.String("i-drop")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := ssmsession.New(aws.Config{Region: "us-east-1"}, func(o *ssmsession.Options) {
+		o.SSM = srv
+		o.SendInterval = 0
+		o.ReconnectTimeout = time.Minute // must fail immediately, not wait a minute
+	})
+	sh, err := client.AttachShell(t.Context(), &ssmsession.AttachInput{
+		SessionID:  aws.ToString(started.SessionId),
+		StreamURL:  aws.ToString(started.StreamUrl),
+		TokenValue: aws.ToString(started.TokenValue),
+		Detach:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(sh, buf); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	close(dropped)
+	_, err = sh.Read(make([]byte, 16))
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("detached drop took %v, expected immediate failure", elapsed)
+	}
+	if err == nil || !strings.Contains(err.Error(), "cannot resume session") {
+		t.Fatalf("Read = %v, want cannot resume error", err)
+	}
+	_ = sh.Close()
+	if srv.Resumed != 0 || len(srv.Terminated) != 0 {
+		t.Fatalf("Resumed=%d Terminated=%v, want none", srv.Resumed, srv.Terminated)
 	}
 }

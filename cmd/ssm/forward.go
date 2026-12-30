@@ -101,14 +101,18 @@ func (a *app) runForward(ctx context.Context, opts *commonOpts, args []string) e
 	}
 	active := make([]activeForward, 0, len(specs))
 	closeAll := func() error {
-		var closeErr error
 		for _, item := range active {
 			_ = item.ln.Close()
 		}
-		for _, item := range active {
-			closeErr = errors.Join(closeErr, item.fwd.Close())
+		errs := make([]error, len(active))
+		var wg sync.WaitGroup
+		for i, item := range active {
+			wg.Go(func() {
+				errs[i] = item.fwd.Close()
+			})
 		}
-		return closeErr
+		wg.Wait()
+		return errors.Join(errs...)
 	}
 
 	for _, spec := range specs {

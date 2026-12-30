@@ -73,7 +73,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 	fs.BoolVar(&asSSH, "ssh", false, "attach as a raw SSH stream (for OpenSSH ProxyCommand)")
 	fs.StringVarP(&localAddr, "local", "L", "", "attach as a port forwarder listening on `[bind_addr:]port`")
 	fs.DurationVar(&halfCloseTimeout, "half-close-timeout", 0, "how long to wait for output after a local client stops sending (with -L)")
-	opts.register(fs)
+	opts.registerClient(fs)
 	fs.Usage = func() {
 		fmt.Fprintln(a.stderr, "Usage: ssm attach [flags] [session-id]")
 		fmt.Fprintln(a.stderr)
@@ -112,6 +112,13 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		return errors.New("cannot combine --ssh and -L/--local")
 	}
 
+	if opts.document != "" || opts.reason != "" || len(opts.params) > 0 {
+		return errors.New("--document, --reason, and --param cannot be used with attach")
+	}
+	if err := opts.validate(); err != nil {
+		return err
+	}
+
 	// Start from environment variables, then overlay JSON, then explicit flags.
 	var jSessionID, jStreamURL, jToken, jTarget string
 	var jsonBytes []byte
@@ -123,7 +130,7 @@ func (a *app) runAttach(ctx context.Context, opts *commonOpts, args []string) er
 		}
 	case rawJSON != "":
 		jsonBytes = []byte(rawJSON)
-	case os.Getenv("SSM_SESSION_JSON") != "":
+	case sessionID == "" && (streamURL == "" || tokenValue == "") && os.Getenv("SSM_SESSION_JSON") != "":
 		jsonBytes = []byte(os.Getenv("SSM_SESSION_JSON"))
 	}
 	if len(jsonBytes) > 0 {

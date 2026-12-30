@@ -216,7 +216,12 @@ func (c *Client) openSession(ctx context.Context, p openParams) (*session, error
 		SendInterval:     interval,
 	})
 	if err != nil {
-		openErr := fmt.Errorf("ssmsession: session %s: %w", s.id, err)
+		var openErr error
+		if s.id != "" {
+			openErr = fmt.Errorf("ssmsession: session %s: %w", s.id, err)
+		} else {
+			openErr = fmt.Errorf("ssmsession: %w", err)
+		}
 		if !s.noTerminate {
 			return nil, errors.Join(openErr, s.terminate(ctx))
 		}
@@ -355,12 +360,16 @@ func (s *session) closedError() error {
 	if err == nil || err == io.EOF {
 		err = io.ErrUnexpectedEOF
 	}
-	if reason := s.CloseReason(); strings.Contains(reason, "Unable to connect to specified port") {
-		return fmt.Errorf("%w: session %s closed: %s: %w", ErrConnectionRefused, s.id, reason, err)
-	} else if reason != "" {
-		return fmt.Errorf("ssmsession: session %s closed: %s: %w", s.id, reason, err)
+	label := "session"
+	if s.id != "" {
+		label = "session " + s.id
 	}
-	return fmt.Errorf("ssmsession: session %s closed: %w", s.id, err)
+	if reason := s.CloseReason(); strings.Contains(reason, "Unable to connect to specified port") {
+		return fmt.Errorf("%w: %s closed: %s: %w", ErrConnectionRefused, label, reason, err)
+	} else if reason != "" {
+		return fmt.Errorf("ssmsession: %s closed: %s: %w", label, reason, err)
+	}
+	return fmt.Errorf("ssmsession: %s closed: %w", label, err)
 }
 
 func (c *Client) dataKey(sessionID, target string) func(context.Context, string, string) ([]byte, []byte, error) {
@@ -396,7 +405,12 @@ type connector struct {
 }
 
 func (c *connector) connect(ctx context.Context, resume bool) (datachannel.Transport, error) {
-	if (resume && !c.noResume) || c.resumeFirst {
+	if resume && c.noResume {
+		// MGS data-channel tokens are single-use; without ssm:ResumeSession
+		// a dropped session cannot be re-established.
+		return nil, datachannel.Permanent(errors.New("cannot resume session without ssm:ResumeSession"))
+	}
+	if resume || c.resumeFirst {
 		out, err := c.resume(ctx)
 		if err != nil {
 			return nil, err

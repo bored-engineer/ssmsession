@@ -87,6 +87,15 @@ func (p *paramFlag) Set(s string) error {
 	return nil
 }
 
+func (o *commonOpts) registerClient(fs *pflag.FlagSet) {
+	fs.StringVar(&o.profile, "profile", o.profile, "AWS shared config profile")
+	fs.StringVar(&o.region, "region", o.region, "AWS region")
+	fs.BoolVar(&o.fast, "fast", o.fast, "disable the 1 MB/s outgoing send rate limit")
+	fs.DurationVar(&o.reconnectTimeout, "reconnect-timeout", o.reconnectTimeout, "timeout for resuming a lost connection")
+	fs.DurationVar(&o.closeTimeout, "close-timeout", o.closeTimeout, "timeout for flushing pending data on close")
+	fs.BoolVarP(&o.verbose, "verbose", "v", o.verbose, "enable debug logging to stderr")
+}
+
 func (o *commonOpts) register(fs *pflag.FlagSet) {
 	fs.StringVar(&o.profile, "profile", o.profile, "AWS shared config profile")
 	fs.StringVar(&o.region, "region", o.region, "AWS region")
@@ -97,6 +106,16 @@ func (o *commonOpts) register(fs *pflag.FlagSet) {
 	fs.DurationVar(&o.reconnectTimeout, "reconnect-timeout", o.reconnectTimeout, "timeout for resuming a lost connection")
 	fs.DurationVar(&o.closeTimeout, "close-timeout", o.closeTimeout, "timeout for flushing pending data on close")
 	fs.BoolVarP(&o.verbose, "verbose", "v", o.verbose, "enable debug logging to stderr")
+}
+
+func (o *commonOpts) validate() error {
+	if o.reconnectTimeout < 0 {
+		return fmt.Errorf("invalid --reconnect-timeout %v: must not be negative", o.reconnectTimeout)
+	}
+	if o.closeTimeout < 0 {
+		return fmt.Errorf("invalid --close-timeout %v: must not be negative", o.closeTimeout)
+	}
+	return nil
 }
 
 func (a *app) clientOptions(opts *commonOpts) []func(*ssmsession.Options) {
@@ -118,6 +137,9 @@ func (a *app) clientOptions(opts *commonOpts) []func(*ssmsession.Options) {
 }
 
 func (a *app) client(ctx context.Context, opts *commonOpts) (*ssmsession.Client, error) {
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
 	if a.newClient != nil {
 		return a.newClient(ctx, opts)
 	}
@@ -284,18 +306,18 @@ func (a *app) serveShell(ctx context.Context, sh *ssmsession.Shell, isTTY bool, 
 	if msg := sh.Handshake().CustomerMessage; msg != "" {
 		fmt.Fprintln(a.stderr, strings.TrimRight(msg, "\r\n"))
 	}
+	pipeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if isTTY {
 		state, err := term.MakeRaw(fd)
 		if err != nil {
 			return errors.Join(err, sh.Close())
 		}
 		defer term.Restore(fd, state)
-		go watchResize(ctx, sh.Done(), fd, cols, rows, func(c, r int) error {
-			return sh.Resize(ctx, c, r)
+		go watchResize(pipeCtx, sh.Done(), fd, cols, rows, func(c, r int) error {
+			return sh.Resize(pipeCtx, c, r)
 		})
 	}
-	pipeCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	err := a.pipe(pipeCtx, sh, func() {
 		// The remote side is a terminal, which has no end of input.
 		if eofSeq != "" {
@@ -338,6 +360,9 @@ func (a *app) runExec(ctx context.Context, opts *commonOpts, args []string) erro
 	if len(pos) < 2 {
 		fs.Usage()
 		return errors.New("usage: ssm exec [flags] <target> <command...>")
+	}
+	if timeout < 0 {
+		return fmt.Errorf("invalid --timeout %v: must not be negative", timeout)
 	}
 	target, command := pos[0], strings.Join(pos[1:], " ")
 	if timeout > 0 {
@@ -384,14 +409,14 @@ func (a *app) runSSH(ctx context.Context, opts *commonOpts, args []string) error
 	}
 	target := pos[0]
 	if len(pos) == 2 {
-		if port != 0 {
+		if fs.Changed("port") {
 			return errors.New("port specified both as flag and argument")
 		}
 		var err error
 		if port, err = parsePort(pos[1], false); err != nil {
 			return fmt.Errorf("invalid port %q: %w", pos[1], err)
 		}
-	} else if port != 0 && (port < 1 || port > 65535) {
+	} else if fs.Changed("port") && (port < 1 || port > 65535) {
 		return fmt.Errorf("invalid port %d", port)
 	}
 	client, err := a.client(ctx, opts)

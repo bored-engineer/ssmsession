@@ -117,6 +117,11 @@ func TestRunArgumentValidation(t *testing.T) {
 		{"ssh bad port", []string{"ssh", "i-123", "99999"}, "invalid port"},
 		{"ssh both port flag and arg", []string{"ssh", "-p", "2222", "i-123", "22"}, "both as flag and argument"},
 		{"ssh bad flag port", []string{"ssh", "--port", "70000", "i-123"}, "invalid port"},
+		{"ssh zero flag port", []string{"ssh", "-p", "0", "i-123"}, "invalid port"},
+		{"exec negative timeout", []string{"exec", "--timeout", "-1s", "i-123", "ls"}, "must not be negative"},
+		{"negative reconnect timeout", []string{"--reconnect-timeout", "-1s", "exec", "i-123", "ls"}, "must not be negative"},
+		{"negative close timeout", []string{"--close-timeout", "-1s", "exec", "i-123", "ls"}, "must not be negative"},
+		{"attach with document flag", []string{"--document", "Doc", "attach", "s-1"}, "cannot be used with attach"},
 		{"forward missing target", []string{"forward"}, "missing target"},
 		{"forward missing ports", []string{"forward", "i-123"}, "expected <local>"},
 		{"forward mix -L and positional", []string{"forward", "-L", "8080:80", "i-123", "8080", "80"}, "cannot combine -L"},
@@ -501,8 +506,10 @@ func TestAttachPresignedZeroCredsEndToEnd(t *testing.T) {
 	q.Set("X-Amz-Signature", "sig")
 	u.RawQuery = q.Encode()
 
-	// Exercise the real production zero-credential path (newClient == nil).
+	// Exercise the real production zero-credential path (newClient == nil),
+	// and verify stale invalid SSM_SESSION_JSON is ignored when --url/--token are given.
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("SSM_SESSION_JSON", "{invalid")
 	var stdout, stderr bytes.Buffer
 	a := &app{
 		stdin:  strings.NewReader("whoami\x04"),

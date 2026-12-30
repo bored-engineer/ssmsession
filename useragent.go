@@ -57,7 +57,11 @@ func addUserAgent(stack *smithymw.Stack) error {
 	if err := middleware.AddRequestUserAgentMiddleware(stack); err != nil {
 		return err
 	}
-	return stack.Build.Add(smithymw.BuildMiddlewareFunc("ssmsessionUserAgent", func(
+	const id = "ssmsessionUserAgent"
+	if _, ok := stack.Build.Get(id); ok {
+		return nil
+	}
+	return stack.Build.Add(smithymw.BuildMiddlewareFunc(id, func(
 		ctx context.Context, in smithymw.BuildInput, next smithymw.BuildHandler,
 	) (smithymw.BuildOutput, smithymw.Metadata, error) {
 		if req, ok := in.Request.(*smithyhttp.Request); ok {
