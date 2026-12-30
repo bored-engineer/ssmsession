@@ -113,7 +113,10 @@ Windows and macOS nodes outside of EC2.
   because the agent resets the password of `ssm-user` whenever a session starts. Start them one after another.
 - If a session ends while the client is disconnected, the remaining output and exit status are lost. This is reported
   as `ErrEnded`.
-- Data is paced to about 1 MB/s per direction, like the official plugin does.
+- Sessions send at most about 1 MB/s, like the official plugin. AWS did not enforce this when tested in December 2026, so
+  it can be changed with `Options.SendInterval`, for example to send as fast as possible:
+  `ssmsession.New(cfg, func(o *ssmsession.Options) { o.SendInterval = 0 })`. Receiving is limited to about the same rate
+  per session by the agent, which can't be changed by the client.
 
 ## Testing
 

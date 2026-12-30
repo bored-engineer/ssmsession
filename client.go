@@ -71,7 +71,15 @@ type Options struct {
 	// ReconnectTimeout bounds the time spent resuming a session after its
 	// connection is lost. It defaults to 1 minute.
 	ReconnectTimeout time.Duration
+	// SendInterval is the minimum delay between the messages of a session,
+	// which carry up to 1 KiB each. New sets it to 1ms before calling its
+	// optFns, which limits sending to about 1 MB/s like the official plugin.
+	// Zero disables the limit. The agent paces what it sends by itself.
+	SendInterval time.Duration
 }
+
+// defaultSendInterval is the interval used by the official plugin and agent.
+const defaultSendInterval = time.Millisecond
 
 // Client starts sessions. It is safe for concurrent use.
 type Client struct {
@@ -84,7 +92,7 @@ type Client struct {
 // New returns a Client. The region and credentials of cfg are also used to sign
 // the websocket requests, which are not signed if there are no credentials.
 func New(cfg aws.Config, optFns ...func(*Options)) *Client {
-	var opts Options
+	opts := Options{SendInterval: defaultSendInterval}
 	for _, fn := range optFns {
 		fn(&opts)
 	}
@@ -140,12 +148,17 @@ func (c *Client) startAny(ctx context.Context, in *ssm.StartSessionInput) (*sess
 		url:      aws.ToString(out.StreamUrl),
 		token:    aws.ToString(out.TokenValue),
 	}
+	interval := c.opts.SendInterval
+	if interval == 0 {
+		interval = -1 // zero is the default of datachannel
+	}
 	s.ch, err = datachannel.Open(ctx, datachannel.Config{
 		Connect:          conn.connect,
 		Verify:           conn.verify,
 		DataKey:          c.dataKey(s.id, aws.ToString(in.Target)),
 		Logger:           c.opts.Logger.With("session_id", s.id),
 		ReconnectTimeout: c.opts.ReconnectTimeout,
+		SendInterval:     interval,
 	})
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("ssmsession: session %s: %w", s.id, err), s.terminate(ctx))
